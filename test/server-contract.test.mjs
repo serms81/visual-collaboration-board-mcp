@@ -86,4 +86,86 @@ test("agent group identities persist in every path version", async () => {
   assert.deepEqual(JSON.parse(output.trim().split("\n").at(-1)), [["a-1", "a-2"], ["a-3"]]);
 });
 
+test("person-uploaded images are stored once, referenced by hash, movable and protected", async () => {
+  const { boardId: id } = await post("/api/boards", { origin: "mcp", toolCallId: "contract-images", width: 640, height: 400 });
+  const png = renderPng({ width: 40, height: 20, paths: [], elements: [], overlays: [] });
+  const upload = (bytes, query, type = "image/png") => json(`/api/boards/${id}/images?${new URLSearchParams(query)}`, { method: "POST", headers: { "content-type": type }, body: bytes });
+  const place = { origin: "ui", toolCallId: "ui-image", x: 10, y: 20, width: 200, height: 100, naturalWidth: 40, naturalHeight: 20 };
+
+  const added = await upload(png, place);
+  assert.equal(added.response.status, 201, JSON.stringify(added.value));
+  const [image] = added.value.added;
+  assert.equal(image.type, "image");
+  assert.equal(image.author, "human");
+  assert.match(image.assetId, /^[0-9a-f]{64}$/);
+
+  const asset = await fetch(`${base}/api/assets/${image.assetId}`);
+  assert.equal(asset.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await asset.arrayBuffer()), png);
+
+  const state = await ok(`/api/boards/${id}/state`);
+  const stored = state.elements.find(element => element.id === image.id);
+  assert.deepEqual([stored.x, stored.y, stored.width, stored.height, stored.mime], [10, 20, 200, 100, "image/png"]);
+  assert.ok(JSON.stringify(state).length < 2000, "state carries the hash, not the image bytes");
+
+  const again = await upload(png, { ...place, x: 300 });
+  assert.equal(again.value.added[0].assetId, image.assetId, "same bytes reuse the same asset");
+
+  const svg = await (await fetch(`${base}/api/boards/${id}/svg`)).text();
+  assert.match(svg, new RegExp(`<image data-element-id="${image.id}"[^>]*href="http://127\\.0\\.0\\.1:4223/api/assets/${image.assetId}"`));
+  assert.ok(svg.indexOf(`data-element-id="${image.id}"`) < svg.indexOf("<polyline") || !svg.includes("<polyline"), "images render below drawings");
+
+  // Negative cases: not an image, outside the board, not from the UI, unknown asset.
+  assert.equal((await upload(Buffer.from("not an image"), place, "image/png")).response.status, 400);
+  assert.equal((await upload(png, { ...place, x: 500 })).response.status, 400);
+  assert.equal((await upload(png, { ...place, origin: "mcp" })).response.status, 400);
+  assert.equal((await fetch(`${base}/api/assets/${"0".repeat(64)}`)).status, 404);
+
+  const moveAgent = await json(`/api/boards/${id}/move-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId: "agent-move", elementIds: [image.id], dx: 5, dy: 5 }) });
+  assert.equal(moveAgent.response.status, 400, "the agent cannot move a person's image without allowHuman");
+  const outside = await json(`/api/boards/${id}/move-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "ui", toolCallId: "ui-move", elementIds: [image.id], dx: 500, dy: 0, allowHuman: true }) });
+  assert.equal(outside.response.status, 400, "a move may not leave the board");
+  await post(`/api/boards/${id}/move-elements`, { origin: "ui", toolCallId: "ui-move", elementIds: [image.id], dx: 30, dy: 40, allowHuman: true });
+  const moved = (await ok(`/api/boards/${id}/state`)).elements.find(element => element.id === image.id);
+  assert.deepEqual([moved.x, moved.y, moved.assetId], [40, 60, image.assetId]);
+
+  await ok(`/api/boards/${id}/undo`, { method: "POST" });
+  assert.equal((await ok(`/api/boards/${id}/state`)).elements.find(element => element.id === image.id).x, 10, "undo restores the previous position");
+});
+
+test("image geometry and crop change in one version, inside the board and the natural size", async () => {
+  const { boardId: id } = await post("/api/boards", { origin: "mcp", toolCallId: "contract-geometry", width: 640, height: 400 });
+  const png = renderPng({ width: 40, height: 20, paths: [], elements: [], overlays: [] });
+  const upload = query => json(`/api/boards/${id}/images?${new URLSearchParams(query)}`, { method: "POST", headers: { "content-type": "image/png" }, body: png });
+  const place = { origin: "ui", toolCallId: "ui-image", x: 10, y: 20, width: 80, height: 40 };
+  assert.equal((await upload(place)).response.status, 400, "the natural size is required");
+  const { value } = await upload({ ...place, naturalWidth: 40, naturalHeight: 20 });
+  const imageId = value.added[0].id;
+  const update = (changes, extra = {}) => json(`/api/boards/${id}/update-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "ui", toolCallId: "ui-update", allowHuman: true, updates: [{ id: imageId, ...changes }], ...extra }) });
+  const read = async () => (await ok(`/api/boards/${id}/state`)).elements.find(element => element.id === imageId);
+
+  const before = (await ok(`/api/boards/${id}/state`)).version;
+  assert.equal((await update({ x: 0, y: 0, width: 640, height: 400, crop: { x: 5, y: 0, width: 32, height: 20 } })).response.status, 200);
+  const covered = await read();
+  assert.deepEqual([covered.x, covered.y, covered.width, covered.height, covered.crop], [0, 0, 640, 400, { x: 5, y: 0, width: 32, height: 20 }]);
+  assert.equal((await ok(`/api/boards/${id}/state`)).version, before + 1, "one update is one version");
+  const svg = await (await fetch(`${base}/api/boards/${id}/svg`)).text();
+  assert.match(svg, new RegExp(`<svg data-element-id="${imageId}"[^>]*viewBox="5 0 32 20"`));
+
+  assert.equal((await update({ crop: null, width: 120, height: 60 })).response.status, 200);
+  const restored = await read();
+  assert.equal(restored.crop, undefined, "crop null removes the crop");
+  assert.deepEqual([restored.width, restored.height], [120, 60]);
+
+  // Negative cases: outside the board, crop beyond the natural size, agent without allowHuman, non-box element.
+  assert.equal((await update({ x: 600 })).response.status, 400);
+  assert.equal((await update({ crop: { x: 30, y: 0, width: 20, height: 20 } })).response.status, 400);
+  assert.equal((await update({ x: 1 }, { origin: "mcp", allowHuman: false })).response.status, 400);
+  const line = await post(`/api/boards/${id}/elements`, { origin: "mcp", toolCallId: "agent-line", elements: [{ type: "line", points: [[0, 0], [10, 10]] }] });
+  const lineUpdate = await json(`/api/boards/${id}/update-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId: "u", updates: [{ id: line.added[0].id, x: 5 }] }) });
+  assert.equal(lineUpdate.response.status, 400);
+  const final = await read();
+  assert.deepEqual([final.width, final.x], [120, 0], "rejected updates change nothing");
+});
+
 after(async () => { await closeBoardServer(); rmSync(dataDir, { recursive: true, force: true }); });

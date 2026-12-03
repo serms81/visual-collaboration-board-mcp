@@ -1,10 +1,11 @@
 {
   "name": "visual-collaboration-board-mcp",
-  "version": "0.13.7",
+  "version": "0.14.0",
   "description": "A local MCP server and browser UI for a shared visual collaboration board.",
   "type": "module",
   "bin": {
-    "vcb-mcp": "bin/vcb-mcp.mjs"
+    "vcb-mcp": "bin/vcb-mcp.mjs",
+    "vcb-assets-gc": "bin/vcb-assets-gc.mjs"
   },
   "files": [
     "bin/",
@@ -15,6 +16,7 @@
   },
   "scripts": {
     "start": "node bin/vcb-mcp.mjs",
+    "assets:gc": "node bin/vcb-assets-gc.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

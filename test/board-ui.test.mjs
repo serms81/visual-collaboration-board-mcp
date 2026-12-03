@@ -63,7 +63,7 @@ test("rich editing, canonical structure, SVG and version recovery", async () => 
 test("served UI exposes collaboration controls and canvas capture route", async () => {
   const created = await post("/api/boards", { origin: "mcp", toolCallId: "test-ui", width: 640, height: 400 });
   const html = await request(`/boards/${created.boardId}`, { expectText: true });
-  for (const marker of ["zoom-in", "select-mode", "data-create", "addHumanElement", "show-drawings", "show-human", "show-agent", "undo", "redo", "Deshaciendo", "historyCursor", "canvas-capture", "connection-alert", "connectionFailure", "Conexión perdida", "No cierres la pestaña", "delete-dialog", "delete-confirm", "delete-cancel"]) assert.match(html, new RegExp(marker.replace("-", "\\-")));
+  for (const marker of ["zoom-in", "select-mode", "data-create", "addHumanElement", "show-drawings", "show-human", "show-agent", "undo", "redo", "Deshaciendo", "historyCursor", "canvas-capture", "connection-alert", "connectionFailure", "Conexión perdida", "No cierres la pestaña", "delete-dialog", "delete-confirm", "delete-cancel", "add-image", "image-file", "uploadImage", "show-images", "zoom-fit", "fitZoom", "image-menu", "contextmenu", "update-elements", "handleAt", "resizeRect", "Cubrir el board", "Restaurar proporción"]) assert.match(html, new RegExp(marker.replace("-", "\\-")));
 });
 
 after(async () => { await closeBoardServer(); rmSync(dataDir, { recursive: true, force: true }); });

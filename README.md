@@ -21,6 +21,9 @@ Environment variables:
 
 - `VCB_PORT` — HTTP port (default `4183`).
 - `VCB_DATA_DIR` — directory for board state, snapshots, history, and evidence.
+- `VCB_ASSETS_DIR` — directory for images uploaded from the board (default `assets/` inside `VCB_DATA_DIR`). Each image is stored once, named by its SHA-256.
+
+Images that no saved board or version references any more can be listed with `vcb-assets-gc` (or `npm run assets:gc`) and deleted with `--apply`. It skips images newer than 60 minutes (`--grace-minutes`) and deletes nothing if any state file cannot be read. Since every board version is kept, an image removed from a board is still used by earlier versions and is not an orphan.
 
 Example Codex MCP configuration:
 

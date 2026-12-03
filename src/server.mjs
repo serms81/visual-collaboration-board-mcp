@@ -16,6 +16,19 @@ const boards = new Map();
 const changeListeners = new Set();
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
 for (const child of ["states", "captures", "model-captures", "boards"]) mkdirSync(join(evidenceDir, child), { recursive: true });
+const assetsDir = process.env.VCB_ASSETS_DIR ?? join(evidenceDir, "assets");
+mkdirSync(assetsDir, { recursive: true });
+const IMAGE_UPLOAD_LIMIT = 8_000_000;
+// Images are stored once by content hash; elements reference them, so snapshots and agent payloads stay small.
+function imageMime(bytes) {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 6 && ["GIF87a", "GIF89a"].includes(bytes.subarray(0, 6).toString("ascii"))) return "image/gif";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
+  return null;
+}
+const assetPath = assetId => join(assetsDir, assetId);
+const validAssetId = assetId => typeof assetId === "string" && /^[0-9a-f]{64}$/.test(assetId) && existsSync(assetPath(assetId));
 
 function record(kind, fields = {}) {
   const event = { at: new Date().toISOString(), epochMs: Date.now(), sessionId, kind, ...fields };
@@ -92,9 +105,16 @@ function validPath(board, points) {
 }
 function validElement(board, element) {
   if (!element || typeof element !== "object" || typeof element.type !== "string") return false;
-  if (!["text", "rectangle", "ellipse", "line", "arrow"].includes(element.type)) return false;
-  if (["text", "rectangle", "ellipse"].includes(element.type) && (!Number.isFinite(element.x) || !Number.isFinite(element.y))) return false;
-  if (["rectangle", "ellipse"].includes(element.type) && (!Number.isFinite(element.width) || !Number.isFinite(element.height) || element.width <= 0 || element.height <= 0)) return false;
+  if (!["text", "rectangle", "ellipse", "line", "arrow", "image"].includes(element.type)) return false;
+  if (["text", "rectangle", "ellipse", "image"].includes(element.type) && (!Number.isFinite(element.x) || !Number.isFinite(element.y))) return false;
+  if (["rectangle", "ellipse", "image"].includes(element.type) && (!Number.isFinite(element.width) || !Number.isFinite(element.height) || element.width <= 0 || element.height <= 0)) return false;
+  if (element.type === "image" && (!validAssetId(element.assetId) || element.x < 0 || element.y < 0 || element.x + element.width > board.width || element.y + element.height > board.height)) return false;
+  if (element.type === "image" && element.crop != null) {
+    // A crop is a source rectangle in the image's natural pixels; it needs the natural size to be checked.
+    const { crop, naturalWidth: nw, naturalHeight: nh } = element;
+    if (!Number.isFinite(nw) || !Number.isFinite(nh) || typeof crop !== "object" || ![crop.x, crop.y, crop.width, crop.height].every(Number.isFinite)) return false;
+    if (crop.width <= 0 || crop.height <= 0 || crop.x < 0 || crop.y < 0 || crop.x + crop.width > nw + 1e-6 || crop.y + crop.height > nh + 1e-6) return false;
+  }
   if (["line", "arrow"].includes(element.type) && !validPath(board, element.points)) return false;
   if (element.strokeWidth !== undefined && (!Number.isFinite(element.strokeWidth) || element.strokeWidth <= 0)) return false;
   return true;
@@ -180,6 +200,13 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url, origin);
   const pathname = url.pathname;
   if (req.method === "GET" && pathname === "/api/health") return respondJson(res, 200, { ok: true, boardCount: boards.size, sessionId });
+  const assetMatch = pathname.match(/^\/api\/assets\/([0-9a-f]{64})$/);
+  if (req.method === "GET" && assetMatch) {
+    if (!existsSync(assetPath(assetMatch[1]))) return respondJson(res, 404, { error: "Asset not found" });
+    const bytes = readFileSync(assetPath(assetMatch[1]));
+    res.writeHead(200, { "content-type": imageMime(bytes) ?? "application/octet-stream", "cache-control": "public, max-age=31536000, immutable" });
+    return res.end(bytes);
+  }
   if (req.method === "GET" && pathname === "/api/boards") return respondJson(res, 200, { boards: [...boards.values()].map(board => ({ boardId: board.id, width: board.width, height: board.height, version: board.version })) });
   if (req.method === "POST" && pathname === "/api/boards") {
     try {
@@ -311,6 +338,55 @@ const server = createServer(async (req, res) => {
       const event = record("elements-added", { boardId: id, version: board.version, elementIds: created.map(element => element.id), toolCallId: input.toolCallId });
       emitBoardChange(board, event);
       return respondJson(res, 201, { boardId: id, version: board.version, added: created.map(element => ({ id: element.id, type: element.type, author: element.author })), humanElementsUnchanged: input.origin === "mcp" });
+    } catch (error) { return respondJson(res, 400, { error: String(error) }); }
+  }
+  if (req.method === "POST" && action === "images") {
+    try {
+      // The person uploads an image as a raw body; placement comes in the query string.
+      if (url.searchParams.get("origin") !== "ui" || !url.searchParams.get("toolCallId")) throw new Error("Images are uploaded from the UI");
+      const bytes = await readBody(req, IMAGE_UPLOAD_LIMIT);
+      const mime = imageMime(bytes);
+      if (!mime) throw new Error("Expected a PNG, JPEG, GIF or WebP image");
+      const [x, y, width, height] = ["x", "y", "width", "height"].map(key => Number(url.searchParams.get(key)));
+      // Check the placement before writing the asset, so a rejected upload leaves no orphan file behind.
+      if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0 || x < 0 || y < 0 || x + width > board.width || y + height > board.height) throw new Error("Image placement must be numeric and inside the board");
+      const [naturalWidth, naturalHeight] = ["naturalWidth", "naturalHeight"].map(key => Number(url.searchParams.get(key)));
+      if (![naturalWidth, naturalHeight].every(value => Number.isInteger(value) && value >= 1 && value <= 20000)) throw new Error("Expected the image's natural width and height");
+      const assetId = createHash("sha256").update(bytes).digest("hex");
+      if (!existsSync(assetPath(assetId))) writeFileSync(assetPath(assetId), bytes);
+      const element = { type: "image", x, y, width, height, assetId, mime, naturalWidth, naturalHeight };
+      if (!validElement(board, element)) throw new Error("Image placement must be numeric and inside the board");
+      board.nextElementNumber += 1;
+      const created = { ...element, id: `e-${board.nextElementNumber}`, author: "human" };
+      board.elements.push(created);
+      board.version += 1; board.capture = null; snapshot(board);
+      const event = record("elements-added", { boardId: id, version: board.version, elementIds: [created.id], toolCallId: url.searchParams.get("toolCallId"), image: { assetId, mime, bytes: bytes.length } });
+      emitBoardChange(board, event);
+      return respondJson(res, 201, { boardId: id, version: board.version, added: [{ id: created.id, type: "image", author: "human", assetId }] });
+    } catch (error) { return respondJson(res, String(error).includes("Body too large") ? 413 : 400, { error: String(error) }); }
+  }
+  if (req.method === "POST" && action === "update-elements") {
+    try {
+      // Changes the geometry of images, rectangles and ellipses (position, size and, for images, crop) in one version.
+      const input = await readJson(req);
+      if (!(input.origin === "mcp" || input.origin === "ui") || typeof input.toolCallId !== "string" || !Array.isArray(input.updates) || input.updates.length < 1 || input.updates.length > 32) throw new Error("Expected 1–32 element updates");
+      const next = input.updates.map(update => {
+        const element = (board.elements ?? []).find(item => item.id === update?.id);
+        if (!element) throw new Error(`Element ${update?.id} not found`);
+        if (!["image", "rectangle", "ellipse"].includes(element.type)) throw new Error(`Element ${element.id} has no box geometry`);
+        if (element.author === "human" && input.allowHuman !== true) throw new Error("Updating human elements requires allowHuman=true");
+        const changed = { ...element };
+        for (const key of ["x", "y", "width", "height"]) if (update[key] !== undefined) changed[key] = update[key];
+        if ("crop" in update) { if (element.type !== "image") throw new Error("Only images can be cropped"); if (update.crop === null) delete changed.crop; else changed.crop = update.crop; }
+        if (!validElement(board, changed) || changed.x < 0 || changed.y < 0 || changed.x + changed.width > board.width || changed.y + changed.height > board.height) throw new Error(`Invalid geometry for ${element.id}`);
+        return [element, changed];
+      });
+      for (const [element, changed] of next) { for (const key of Object.keys(element)) if (!(key in changed)) delete element[key]; Object.assign(element, changed); }
+      board.version += 1; board.capture = null; snapshot(board);
+      const updated = next.map(([element]) => element.id);
+      const event = record("elements-updated", { boardId: id, version: board.version, updated, toolCallId: input.toolCallId });
+      emitBoardChange(board, event);
+      return respondJson(res, 200, { boardId: id, version: board.version, updated });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
   if (req.method === "POST" && action === "move-elements") {
@@ -511,7 +587,7 @@ const server = createServer(async (req, res) => {
     return res.end(bytes);
   }
   if (req.method === "GET" && action === "svg") {
-    const bytes = Buffer.from(renderSvg(board), "utf8");
+    const bytes = Buffer.from(renderSvg(board, { assetUrl: assetId => `${origin}/api/assets/${assetId}` }), "utf8");
     const hash = sha(bytes);
     record("model-svg-served", { boardId: id, version: board.version, sha256: hash, toolCallId: req.headers["x-tool-call-id"] ?? null });
     res.writeHead(200, { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "no-store", "x-board-id": id, "x-board-version": String(board.version), "x-render-source": "server-model", "x-render-sha256": hash, "x-render-width": String(board.width), "x-render-height": String(board.height) });
