@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.7 — 2026-12-03
+
+- The board page fills the browser window: the canvas frame and side panel take the remaining height and scroll on their own. The page itself no longer scrolls, so injected nodes or classic scrollbars cannot overflow it. Below 820px wide the page grows vertically as before.
+- Drawing tools (create, edit, grid snap) moved from the top bar to the top of the side panel; the view block sticks to the panel's bottom on tall screens. Below 820px the tools sit above the canvas and the view block below it.
+- The undo/redo note sits under its buttons, and the author filters show a colour swatch instead of the bottom legend.
+- Status pills and the activity line moved above the canvas; on connect, the activity line reports the loaded board version.
+
 ## 0.13.6 — 2026-09-25
 
 - Fixed semantic group persistence so every saved path version includes its group and current member IDs.
