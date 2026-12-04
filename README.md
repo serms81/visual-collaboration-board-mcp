@@ -15,7 +15,9 @@ npm install
 npm start
 ```
 
-The server exposes MCP tools over STDIO. The local HTTP board server starts when the first board tool is called. `create_board` returns a local URL; open that URL in a browser before requesting a current canvas capture.
+The server exposes MCP tools over STDIO. The local HTTP board server starts when the first board tool is called. `create_board` returns a local URL; open that URL in a browser before requesting a current canvas capture. `http://127.0.0.1:4183/boards` lists every board with a thumbnail.
+
+Boards have layers: what the person draws goes to the active layer, and the agent's contributions go to its own "Agente" layer, which the person can hide, lock or reorder to compare a proposal with their own work.
 
 Environment variables:
 

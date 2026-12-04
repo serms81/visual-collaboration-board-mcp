@@ -30,9 +30,15 @@ test("human rich drawing has preview, active mode, movement and UI undo/redo", a
   assert.notEqual(gridVisible, gridHidden);
   assert.equal((await json(`/api/boards/${board.boardId}/state`)).version, 0);
   await page.locator("#show-grid").check();
-  assert.equal(await page.locator("#show-drawings").isChecked(), true);
-  await page.locator("#show-drawings").uncheck();
-  await page.locator("#show-drawings").check();
+  // Hiding and showing a layer is a shared view setting, not a version.
+  const layerVisible = async () => (await json(`/api/boards/${board.boardId}/state`)).layers.find(layer => layer.id === "l-dibujo").visible;
+  const eye = page.locator('#layer-list li[data-id="l-dibujo"] .layer-eye');
+  assert.equal(await layerVisible(), true);
+  await eye.click();
+  await page.waitForFunction(async id => (await (await fetch(`/api/boards/${id}/state`)).json()).layers[0].visible === false, board.boardId);
+  await page.locator('#layer-list li[data-id="l-dibujo"] .layer-eye').click();
+  await page.waitForFunction(async id => (await (await fetch(`/api/boards/${id}/state`)).json()).layers[0].visible === true, board.boardId);
+  assert.equal((await json(`/api/boards/${board.boardId}/state`)).version, 0);
   await page.locator('[data-create="rectangle"]').click();
   assert.equal(await page.locator('[data-create="rectangle"]').evaluate(node => node.classList.contains("active")), true);
   const start = { x: box.x + 120, y: box.y + 100 };

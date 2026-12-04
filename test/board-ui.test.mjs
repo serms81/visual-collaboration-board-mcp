@@ -63,7 +63,29 @@ test("rich editing, canonical structure, SVG and version recovery", async () => 
 test("served UI exposes collaboration controls and canvas capture route", async () => {
   const created = await post("/api/boards", { origin: "mcp", toolCallId: "test-ui", width: 640, height: 400 });
   const html = await request(`/boards/${created.boardId}`, { expectText: true });
-  for (const marker of ["zoom-in", "select-mode", "data-create", "addHumanElement", "show-drawings", "show-human", "show-agent", "undo", "redo", "Deshaciendo", "historyCursor", "canvas-capture", "connection-alert", "connectionFailure", "Conexión perdida", "No cierres la pestaña", "delete-dialog", "delete-confirm", "delete-cancel", "add-image", "image-file", "uploadImage", "show-images", "zoom-fit", "fitZoom", "image-menu", "contextmenu", "update-elements", "handleAt", "resizeRect", "Cubrir el board", "Restaurar proporción"]) assert.match(html, new RegExp(marker.replace("-", "\\-")));
+  for (const marker of ["zoom-in", "select-mode", "data-create", "addHumanElement", "layer-list", "add-layer", "orderedObjects", "Traer al frente", "Mover a capa", "show-human", "show-agent", "undo", "redo", "Deshaciendo", "historyCursor", "canvas-capture", "connection-alert", "connectionFailure", "Conexión perdida", "No cierres la pestaña", "delete-dialog", "delete-confirm", "delete-cancel", "add-image", "image-file", "uploadImage", "zoom-fit", "fitZoom", "image-menu", "contextmenu", "update-elements", "handleAt", "resizeRect", "Cubrir el board", "Restaurar proporción"]) assert.match(html, new RegExp(marker.replace("-", "\\-")));
+});
+
+test("/boards is a navigable index with escaped titles, and / redirects to it", async () => {
+  const titled = await post("/api/boards", { origin: "mcp", toolCallId: "index-titled", width: 800, height: 500 });
+  await post(`/api/boards/${titled.boardId}/elements`, { origin: "mcp", toolCallId: "index-title", elements: [{ type: "text", x: 10, y: 20, text: "1" }, { type: "text", x: 10, y: 400, text: "nota al pie" }, { type: "text", x: 10, y: 60, fontSize: 28, text: "Plano <script>alert(1)</script> & más" }] });
+  const untitled = await post("/api/boards", { origin: "mcp", toolCallId: "index-untitled", width: 640, height: 400 });
+
+  const html = await request("/boards", { expectText: true });
+  for (const id of [titled.boardId, untitled.boardId]) {
+    assert.match(html, new RegExp(`href="/boards/${id}"`), `${id} links to its board`);
+    assert.match(html, new RegExp(`src="/api/boards/${id}/svg"`), `${id} has a thumbnail`);
+  }
+  assert.match(html, /<strong class="">Plano &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; más<\/strong>/, "the title is the largest text, escaped, not a short label or a later note");
+  assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/, "no raw markup from board content");
+  assert.match(html, /Sin título/);
+  assert.match(html, /800×500 · v1/);
+
+  const root = await fetch(`${base}/`, { redirect: "manual" });
+  assert.equal(root.status, 302);
+  assert.equal(root.headers.get("location"), "/boards");
+  assert.equal((await fetch(`${base}/boards/`)).status, 200, "a trailing slash also serves the index");
+  assert.match(await request(`/boards/${titled.boardId}`, { expectText: true }), /href="\/boards">← Boards/);
 });
 
 after(async () => { await closeBoardServer(); rmSync(dataDir, { recursive: true, force: true }); });

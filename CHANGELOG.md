@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.0 — 2026-12-04
+
+- **Layers.** Every board has ordered layers (bottom to top) with a name, visibility and a lock; every path, shape, text and image belongs to a layer and has an order inside it. The Layers panel (eye, lock, click to activate, double click to rename, up/down, drag to reorder, delete, + Layer) replaces the Images and Drawings toggles.
+- What the person draws or uploads goes to the active layer, remembered per board in each browser; drawing on a hidden or locked layer warns and creates nothing. The agent always writes to its own "Agente" layer, created on top the first time; new layers go below it. The board structure exposes `layers`, `layerId` and `z`; the agent cannot manage layers.
+- Adding, renaming, reordering and deleting layers (deleting removes their objects) are undoable versions; showing, hiding, locking and unlocking are saved and shared without a version. The server refuses the person's writes, moves and deletions on a locked layer.
+- Right-click menu for any object: Bring to front, Send to back and Move to layer; image actions still appear only on images. New routes `layers` and `arrange`.
+- Boards saved before layers get "Fondo" (images), "Dibujo" (the person's) and "Agente" (the agent's) on read, with the same painting order as before, without rewriting their files.
+- The SVG groups each layer in a `<g>` marked as an Inkscape layer (`inkscape:groupmode="layer"`, `inkscape:label`); locked layers carry `sodipodi:insensitive`, and hidden layers are kept with `display="none"`.
+- `/boards` is a navigable index: one card per board, most recently changed first, with a thumbnail, a title (the largest text, short labels skipped), size, version, last change and authorship, plus a filter. `/` redirects to it and every board links back.
+- Fixed: moving one of your own strokes from the board UI always failed with HTTP 400, because `move-paths` only accepted MCP calls.
+
 ## 0.14.0 — 2026-12-03
 
 - The person can add their own images (PNG, JPEG, WebP or GIF, up to 8 MB) with the Image button, by pasting or by dropping them on the board. They enter scaled to 60% of the board and behave like any element: select, drag, delete and undo. They render below every drawing and have their own Images toggle in the View panel.

@@ -1,10 +1,12 @@
 import { createServer } from "node:http";
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { renderPng } from "./png.mjs";
 import { renderSvg } from "./svg.mjs";
+import { boardSummary, renderBoardIndex } from "./board-index.mjs";
+import { normalizeLayers, agentLayer, defaultHumanLayer, layerById, maxZ } from "./layers.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const evidenceDir = process.env.VCB_DATA_DIR ?? join(here, "..", "data");
@@ -133,11 +135,30 @@ function snapElement(board, element) {
   if (Number.isFinite(snapped.height)) snapped.height = Math.max(board.grid.size, snapCoordinate(board, snapped.height));
   return snapped;
 }
+// The layer for new content: the agent always writes to its own layer; the person to the layer the UI
+// names (which must exist and be unlocked) or, if none, the topmost unlocked layer that is not the agent's.
+function resolveLayer(board, author, layerId) {
+  if (author === "agent") return agentLayer(board).id;
+  if (layerId === undefined || layerId === null || layerId === "") {
+    const layer = defaultHumanLayer(board);
+    if (!layer || layer.locked) throw new Error("Every layer is locked");
+    return layer.id;
+  }
+  const layer = layerById(board, layerId);
+  if (!layer) throw new Error(`Layer ${layerId} not found`);
+  if (layer.locked) throw new Error(`Layer ${layer.name} is locked`);
+  return layer.id;
+}
+function assertUnlocked(board, objects) {
+  for (const object of objects) { const layer = layerById(board, object.layerId); if (layer?.locked) throw new Error(`Layer ${layer.name} is locked`); }
+}
 function addPath(board, author, points, toolCallId = null, metadata = {}, beforeSnapshot = null) {
   const prefix = author === "human" ? "h" : "a";
+  const { layerId: requestedLayer, ...rest } = metadata;
+  const layerId = resolveLayer(board, author, requestedLayer);
   board.nextPathNumber[author] += 1;
   const id = `${prefix}-${board.nextPathNumber[author]}`;
-  const path = { id, author, color: author === "human" ? "#2459a6" : "#cf3b46", width: 5, points, ...metadata };
+  const path = { id, author, color: author === "human" ? "#2459a6" : "#cf3b46", width: 5, points, ...rest, layerId, z: maxZ(board) + 1 };
   board.paths.push(path); board.version += 1; board.capture = null;
   beforeSnapshot?.(path);
   snapshot(board);
@@ -167,7 +188,8 @@ function recoverMissingGroups(state) {
     if (!group.pathIds.includes(path.id)) group.pathIds.push(path.id);
   }
   state.groups = groups;
-  return state;
+  // Every read of a saved state goes through here, so boards saved before layers existed get them on read.
+  return normalizeLayers(state);
 }
 
 function loadBoards() {
@@ -216,12 +238,18 @@ const server = createServer(async (req, res) => {
       const height = input.height === undefined ? 400 : input.height;
       if (!Number.isInteger(width) || !Number.isInteger(height) || width < 320 || height < 240 || width > 2400 || height > 1600) throw new Error("Board dimensions must be integers within 320..2400 × 240..1600");
       const id = `board-${randomUUID().slice(0, 8)}`;
-      const board = { id, width, height, version: 0, grid: { size: 24, snap: false }, paths: [], elements: [], groups: [], nextPathNumber: { human: 0, agent: 0 }, nextElementNumber: 0, nextGroupNumber: 0, overlays: [], capture: null, subscribers: new Set() };
+      const board = { id, width, height, version: 0, grid: { size: 24, snap: false }, paths: [], elements: [], groups: [], nextPathNumber: { human: 0, agent: 0 }, nextElementNumber: 0, nextGroupNumber: 0, overlays: [], layers: [{ id: "l-dibujo", name: "Dibujo", visible: true, locked: false }], nextLayerNumber: 1, capture: null, subscribers: new Set() };
       boards.set(id, board); snapshot(board);
       const boardUrl = `${origin}/boards/${id}`;
       record("board-created", { boardId: id, version: 0, toolCallId: input.toolCallId, url: boardUrl });
       return respondJson(res, 201, { boardId: id, url: boardUrl, version: 0, width, height });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
+  }
+  if (req.method === "GET" && pathname === "/") { res.writeHead(302, { location: "/boards" }); return res.end(); }
+  if (req.method === "GET" && (pathname === "/boards" || pathname === "/boards/")) {
+    const modifiedAt = boardId => { try { return statSync(join(evidenceDir, "boards", `${boardId}.json`)).mtimeMs; } catch { return null; } };
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    return res.end(renderBoardIndex([...boards.values()].map(board => boardSummary(board, modifiedAt(board.id)))));
   }
   const pageMatch = pathname.match(/^\/boards\/([^/]+)$/);
   if (req.method === "GET" && pageMatch) {
@@ -241,7 +269,7 @@ const server = createServer(async (req, res) => {
     record("board-closed", { boardId: id, version: board.version });
     return respondJson(res, 200, { boardId: id, closed: true });
   }
-  if (req.method === "GET" && action === "state") return respondJson(res, 200, { id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, historyVersions: board.historyVersions ?? [board.version], historyCursor: board.historyCursor ?? 0, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
+  if (req.method === "GET" && action === "state") return respondJson(res, 200, { id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, historyVersions: board.historyVersions ?? [board.version], historyCursor: board.historyCursor ?? 0, layers: board.layers, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
   if (req.method === "POST" && action === "grid") {
     try {
       const input = await readJson(req);
@@ -306,7 +334,7 @@ const server = createServer(async (req, res) => {
     try {
       const input = await readJson(req);
       if (!validPath(board, input.points)) throw new Error("Expected 2–512 board-coordinate points");
-      return respondJson(res, 201, addPath(board, "human", input.points));
+      return respondJson(res, 201, addPath(board, "human", input.points, null, { layerId: input.layerId }));
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
   if (req.method === "POST" && action === "agent-paths") {
@@ -326,11 +354,12 @@ const server = createServer(async (req, res) => {
       if (!(input.origin === "mcp" || input.origin === "ui") || typeof input.toolCallId !== "string" || !Array.isArray(input.elements) || input.elements.length < 1 || input.elements.length > 16) throw new Error("Expected 1–16 elements");
       const elements = input.origin === "ui" && board.grid?.snap ? input.elements.map(element => snapElement(board, element)) : input.elements;
       if (elements.some(element => !validElement(board, element))) throw new Error("Invalid rich element");
+      const author = input.origin === "ui" ? "human" : "agent";
+      const layerId = resolveLayer(board, author, input.layerId);
       const created = elements.map(element => {
         board.nextElementNumber += 1;
         const id = `e-${board.nextElementNumber}`;
-        const author = input.origin === "ui" ? "human" : "agent";
-        const normalized = { ...element, id, author, color: element.color ?? (author === "human" ? "#2459a6" : "#cf3b46"), strokeWidth: element.strokeWidth ?? 2 };
+        const normalized = { ...element, id, author, color: element.color ?? (author === "human" ? "#2459a6" : "#cf3b46"), strokeWidth: element.strokeWidth ?? 2, layerId, z: maxZ(board) + 1 };
         board.elements.push(normalized);
         return normalized;
       });
@@ -352,18 +381,90 @@ const server = createServer(async (req, res) => {
       if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0 || x < 0 || y < 0 || x + width > board.width || y + height > board.height) throw new Error("Image placement must be numeric and inside the board");
       const [naturalWidth, naturalHeight] = ["naturalWidth", "naturalHeight"].map(key => Number(url.searchParams.get(key)));
       if (![naturalWidth, naturalHeight].every(value => Number.isInteger(value) && value >= 1 && value <= 20000)) throw new Error("Expected the image's natural width and height");
+      // The layer is also checked before writing (a locked or unknown layer must not leave a file behind).
+      const layerId = resolveLayer(board, "human", url.searchParams.get("layerId"));
       const assetId = createHash("sha256").update(bytes).digest("hex");
       if (!existsSync(assetPath(assetId))) writeFileSync(assetPath(assetId), bytes);
       const element = { type: "image", x, y, width, height, assetId, mime, naturalWidth, naturalHeight };
       if (!validElement(board, element)) throw new Error("Image placement must be numeric and inside the board");
       board.nextElementNumber += 1;
-      const created = { ...element, id: `e-${board.nextElementNumber}`, author: "human" };
+      const created = { ...element, id: `e-${board.nextElementNumber}`, author: "human", layerId, z: maxZ(board) + 1 };
       board.elements.push(created);
       board.version += 1; board.capture = null; snapshot(board);
       const event = record("elements-added", { boardId: id, version: board.version, elementIds: [created.id], toolCallId: url.searchParams.get("toolCallId"), image: { assetId, mime, bytes: bytes.length } });
       emitBoardChange(board, event);
       return respondJson(res, 201, { boardId: id, version: board.version, added: [{ id: created.id, type: "image", author: "human", assetId }] });
     } catch (error) { return respondJson(res, String(error).includes("Body too large") ? 413 : 400, { error: String(error) }); }
+  }
+  if (req.method === "POST" && action === "layers") {
+    try {
+      // Layer operations from the UI. Showing, hiding, locking and unlocking are view settings: saved and shared,
+      // but they do not create a version. Adding, renaming, reordering and deleting do, so they can be undone.
+      const input = await readJson(req);
+      if (input.origin !== "ui" || typeof input.toolCallId !== "string") throw new Error("Layers are managed from the UI");
+      const layer = input.layerId === undefined ? null : layerById(board, input.layerId);
+      if (input.layerId !== undefined && !layer) throw new Error(`Layer ${input.layerId} not found`);
+      const cleanName = name => { if (typeof name !== "string" || !name.trim() || name.trim().length > 60) throw new Error("A layer name needs 1–60 characters"); return name.trim(); };
+      let versioned = true, result = {};
+      if (input.op === "add") {
+        board.nextLayerNumber = (board.nextLayerNumber ?? board.layers.length) + 1;
+        const added = { id: `l-${board.nextLayerNumber}`, name: cleanName(input.name ?? `Capa ${board.nextLayerNumber}`), visible: true, locked: false };
+        // A new layer goes just below the agent's, so the agent's proposal stays on top.
+        const agentIndex = board.layers.findIndex(item => item.agent);
+        board.layers.splice(agentIndex === -1 ? board.layers.length : agentIndex, 0, added);
+        result = { layerId: added.id };
+      } else if (input.op === "rename") {
+        if (!layer) throw new Error("rename needs a layerId");
+        layer.name = cleanName(input.name);
+      } else if (input.op === "reorder") {
+        const order = input.order;
+        if (!Array.isArray(order) || order.length !== board.layers.length || new Set(order).size !== order.length || order.some(layerId => !layerById(board, layerId))) throw new Error("reorder needs every layer id exactly once, bottom to top");
+        board.layers = order.map(layerId => layerById(board, layerId));
+      } else if (input.op === "delete") {
+        if (!layer) throw new Error("delete needs a layerId");
+        if (board.layers.length === 1) throw new Error("A board needs at least one layer");
+        if (layer.locked) throw new Error(`Layer ${layer.name} is locked`);
+        const removedObjects = [...board.paths, ...board.elements].filter(object => object.layerId === layer.id).map(object => object.id);
+        board.paths = board.paths.filter(path => path.layerId !== layer.id);
+        board.elements = board.elements.filter(element => element.layerId !== layer.id);
+        board.layers = board.layers.filter(item => item.id !== layer.id);
+        result = { removedObjects };
+      } else if (input.op === "set") {
+        if (!layer) throw new Error("set needs a layerId");
+        if (input.visible !== undefined) { if (typeof input.visible !== "boolean") throw new Error("visible must be a boolean"); layer.visible = input.visible; }
+        if (input.locked !== undefined) { if (typeof input.locked !== "boolean") throw new Error("locked must be a boolean"); layer.locked = input.locked; }
+        versioned = false;
+      } else throw new Error("Expected op add, rename, reorder, delete or set");
+      if (versioned) { board.version += 1; board.capture = null; snapshot(board); } else persistCurrent(board);
+      const event = record("layers-changed", { boardId: id, version: board.version, op: input.op, layerId: input.layerId ?? result.layerId ?? null, toolCallId: input.toolCallId });
+      emitBoardChange(board, event);
+      return respondJson(res, 200, { boardId: id, version: board.version, layers: board.layers, ...result });
+    } catch (error) { return respondJson(res, 400, { error: String(error) }); }
+  }
+  if (req.method === "POST" && action === "arrange") {
+    try {
+      // Moves paths and elements to another layer and/or brings them to the front or sends them to the back of their layer.
+      const input = await readJson(req);
+      if (!(input.origin === "mcp" || input.origin === "ui") || typeof input.toolCallId !== "string" || !Array.isArray(input.ids) || input.ids.length < 1 || input.ids.length > 32) throw new Error("Expected 1–32 object ids");
+      if (input.layerId === undefined && !["front", "back"].includes(input.position)) throw new Error("Expected a layerId and/or position front or back");
+      const objects = input.ids.map(objectId => [...board.paths, ...board.elements].find(object => object.id === objectId));
+      if (objects.some(object => !object)) throw new Error("One or more object ids were not found");
+      if (objects.some(object => object.author === "human") && input.allowHuman !== true) throw new Error("Arranging human content requires allowHuman=true");
+      if (input.origin === "ui") assertUnlocked(board, objects);
+      const target = input.layerId === undefined ? null : layerById(board, input.layerId);
+      if (input.layerId !== undefined && !target) throw new Error(`Layer ${input.layerId} not found`);
+      if (target?.locked) throw new Error(`Layer ${target.name} is locked`);
+      for (const object of objects) if (target) object.layerId = target.id;
+      const position = input.position ?? "front";
+      for (const object of objects) {
+        const zs = [...board.paths, ...board.elements].filter(other => other.layerId === object.layerId && other !== object).map(other => other.z);
+        object.z = position === "back" ? (zs.length ? Math.min(...zs) : 0) - 1 : (zs.length ? Math.max(...zs) : 0) + 1;
+      }
+      board.version += 1; board.capture = null; snapshot(board);
+      const event = record("objects-arranged", { boardId: id, version: board.version, ids: input.ids, layerId: target?.id ?? null, position, toolCallId: input.toolCallId });
+      emitBoardChange(board, event);
+      return respondJson(res, 200, { boardId: id, version: board.version, arranged: input.ids });
+    } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
   if (req.method === "POST" && action === "update-elements") {
     try {
@@ -375,6 +476,7 @@ const server = createServer(async (req, res) => {
         if (!element) throw new Error(`Element ${update?.id} not found`);
         if (!["image", "rectangle", "ellipse"].includes(element.type)) throw new Error(`Element ${element.id} has no box geometry`);
         if (element.author === "human" && input.allowHuman !== true) throw new Error("Updating human elements requires allowHuman=true");
+        if (input.origin === "ui") assertUnlocked(board, [element]);
         const changed = { ...element };
         for (const key of ["x", "y", "width", "height"]) if (update[key] !== undefined) changed[key] = update[key];
         if ("crop" in update) { if (element.type !== "image") throw new Error("Only images can be cropped"); if (update.crop === null) delete changed.crop; else changed.crop = update.crop; }
@@ -397,6 +499,7 @@ const server = createServer(async (req, res) => {
       const requested = new Set(input.elementIds); const selected = (board.elements ?? []).filter(element => requested.has(element.id));
       if (selected.length !== requested.size) throw new Error("One or more element IDs were not found");
       if (selected.some(element => element.author === "human") && input.allowHuman !== true) throw new Error("Moving human elements requires allowHuman=true");
+      if (input.origin === "ui") assertUnlocked(board, selected);
       for (const element of selected) {
         const moved = { ...element, x: element.x + input.dx, y: element.y + input.dy, points: element.points?.map(([x, y]) => [x + input.dx, y + input.dy]) };
         if (!validElement(board, moved) || moved.x < 0 || moved.y < 0 || (moved.width && moved.x + moved.width > board.width) || (moved.height && moved.y + moved.height > board.height) || moved.points?.some(([x, y]) => x < 0 || x > board.width || y < 0 || y > board.height)) throw new Error(`Move would leave board bounds for ${element.id}`);
@@ -415,6 +518,7 @@ const server = createServer(async (req, res) => {
       const requested = new Set(input.elementIds); const selected = (board.elements ?? []).filter(element => requested.has(element.id));
       if (selected.length !== requested.size) throw new Error("One or more element IDs were not found");
       if (selected.some(element => element.author === "human") && input.allowHuman !== true) throw new Error("Removing human elements requires allowHuman=true");
+      if (input.origin === "ui") assertUnlocked(board, selected);
       board.elements = board.elements.filter(element => !requested.has(element.id));
       board.version += 1; board.capture = null; snapshot(board);
       const event = record("elements-removed", { boardId: id, version: board.version, removed: [...requested], toolCallId: input.toolCallId });
@@ -425,11 +529,13 @@ const server = createServer(async (req, res) => {
   if (req.method === "POST" && action === "move-paths") {
     try {
       const input = await readJson(req);
-      if (input.origin !== "mcp" || typeof input.toolCallId !== "string" || !Array.isArray(input.pathIds) || input.pathIds.length < 1 || input.pathIds.length > 32) throw new Error("Expected 1–32 path IDs");
+      // The UI moves the person's paths through this route too; it used to accept only MCP calls.
+      if (!(input.origin === "mcp" || input.origin === "ui") || typeof input.toolCallId !== "string" || !Array.isArray(input.pathIds) || input.pathIds.length < 1 || input.pathIds.length > 32) throw new Error("Expected 1–32 path IDs");
       if (!Number.isFinite(input.dx) || !Number.isFinite(input.dy)) throw new Error("Expected numeric dx and dy");
       const requested = new Set(input.pathIds);
       const selected = board.paths.filter(path => requested.has(path.id));
       if (selected.length !== requested.size) throw new Error("One or more path IDs were not found");
+      if (input.origin === "ui") assertUnlocked(board, selected);
       if (selected.some(path => path.author === "human") && input.allowHuman !== true) throw new Error("Moving human paths requires allowHuman=true");
       const moved = selected.map(path => {
         const points = path.points.map(([x, y]) => [x + input.dx, y + input.dy]);
@@ -462,7 +568,7 @@ const server = createServer(async (req, res) => {
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
   if (req.method === "GET" && action === "structure") {
-    return respondJson(res, 200, { format: "vcb-board-structure", schemaVersion: 1, id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, groups: board.groups, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
+    return respondJson(res, 200, { format: "vcb-board-structure", schemaVersion: 1, id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, layers: board.layers, groups: board.groups, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
   }
   if (req.method === "POST" && action === "remove-agent-groups") {
     try {
@@ -487,6 +593,7 @@ const server = createServer(async (req, res) => {
       const requested = new Set(input.pathIds);
       const removed = board.paths.filter(path => path.author === "agent" && requested.has(path.id)).map(path => path.id);
       if (removed.length === 0) throw new Error("No matching agent paths found");
+      if (input.origin === "ui") assertUnlocked(board, board.paths.filter(path => removed.includes(path.id)));
       board.paths = board.paths.filter(path => !removed.includes(path.id));
       board.version += 1; board.capture = null; snapshot(board);
       const event = record("paths-removed", { boardId: id, version: board.version, removed, toolCallId: input.toolCallId });
@@ -502,6 +609,7 @@ const server = createServer(async (req, res) => {
       const requested = new Set(input.pathIds);
       const removed = board.paths.filter(path => path.author === "human" && requested.has(path.id)).map(path => path.id);
       if (removed.length === 0) throw new Error("No matching human paths found");
+      if (input.origin === "ui") assertUnlocked(board, board.paths.filter(path => removed.includes(path.id)));
       board.paths = board.paths.filter(path => !removed.includes(path.id));
       board.version += 1; board.capture = null; snapshot(board);
       const event = record("human-paths-removed", { boardId: id, version: board.version, removed, force: input.force === true, toolCallId: input.toolCallId });
