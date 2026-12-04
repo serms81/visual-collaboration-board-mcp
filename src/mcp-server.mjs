@@ -24,7 +24,22 @@ function failure(kind, toolCallId, error, extra = {}) {
   record(kind, { toolCallId, ...extra, outcome: "error", error: String(error) });
   return { isError: true, content: [{ type: "text", text: String(error) }] };
 }
-const server = new McpServer({ name: "visual-collaboration-board", version: "0.15.0" }, { capabilities: { resources: { subscribe: true } } });
+const server = new McpServer({ name: "visual-collaboration-board", version: "0.16.0" }, { capabilities: { resources: { subscribe: true } } });
+
+// Who is writing: the MCP client (from the initialize handshake) plus the session that launched this
+// process. Claude Code passes CLAUDE_CODE_SESSION_ID to its MCP servers, but not the session name, so the
+// name comes from VCB_AGENT_NAME when set and otherwise the label shows the short session id. Without any
+// session variable the id is this process's own, which still tells two agents apart.
+const processSession = randomUUID();
+const CLIENT_LABELS = { "claude-code": "Claude Code", "codex-mcp-client": "Codex", codex: "Codex" };
+function agentIdentity(clientName = server.server.getClientVersion()?.name, env = process.env) {
+  const client = typeof clientName === "string" && clientName.trim() ? clientName.trim() : "mcp";
+  const session = (env.CLAUDE_CODE_SESSION_ID || env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || processSession).replace(/[^A-Za-z0-9]/g, "").slice(0, 8);
+  const name = env.VCB_AGENT_NAME?.trim();
+  const clientSlug = client.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(0, 40) || "mcp";
+  const clientLabel = CLIENT_LABELS[client.toLowerCase()] ?? client;
+  return { id: `${clientSlug}:${session}`, label: `${clientLabel} · ${name || session}`.slice(0, 80) };
+}
 
 async function readBoardResource(uri, boardId, kind) {
   await ensureBoardServer();
@@ -90,7 +105,7 @@ server.registerTool("create_board", {
   try {
     await ensureBoardServer();
     const response = await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ origin: "mcp", toolCallId, width, height }) });
+    body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, width, height }) });
     const result = await json(response);
     record("create_board-result", { toolCallId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -109,7 +124,7 @@ server.registerTool("list_boards", {
 
 server.registerTool("get_board_history", {
   title: "Get board history",
-  description: "List persisted versions of a board without changing its current state.",
+  description: "List persisted versions of a board without changing its current state. actions lists every undo, redo and version restore the person made (only the person can): versions, the objects that disappeared, reappeared or changed, and agentIds, the agents whose content was affected.",
   inputSchema: z.object({ boardId: z.string().min(1) })
 }, async ({ boardId }) => {
   const toolCallId = randomUUID();
@@ -127,15 +142,8 @@ server.registerTool("get_board_version", {
   catch (error) { return failure("get_board_version", toolCallId, error, { boardId, version }); }
 });
 
-for (const action of ["undo", "redo"]) server.registerTool(`${action}_board`, {
-  title: action === "undo" ? "Undo the latest board change" : "Redo a board change",
-  description: `${action === "undo" ? "Move backward" : "Move forward"} in the board history without creating a synthetic snapshot. A new edit after undo opens a new history branch.`,
-  inputSchema: z.object({ boardId: z.string().min(1) })
-}, async ({ boardId }) => {
-  const toolCallId = randomUUID();
-  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/${action}`, { method: "POST", headers: { "x-tool-call-id": toolCallId } }); const result = await json(response); record(`${action}_board-result`, { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
-  catch (error) { return failure(`${action}_board-result`, toolCallId, error, { boardId }); }
-});
+// There is no undo_board or redo_board: undo and redo move the whole board's history, whoever made the
+// change, so they belong to the person in the UI. An agent removes its own content with the remove tools.
 
 server.registerTool("get_board_capture", {
   title: "See the browser canvas bitmap",
@@ -185,7 +193,7 @@ const boardPointsSchema = z.array(boardPointSchema).min(2).max(512).describe("Or
 
 server.registerTool("add_agent_paths", {
   title: "Add paths to the open board",
-  description: "Add 1–4 new red paths. Each path has points: [[x, y], ...] with JSON numbers, not quoted strings. Coordinates use the board's native canvas size: top-left origin, x right, y down; browser zoom does not change them. Use get_board_structure for width and height. Preserve all human paths. The open browser updates automatically.",
+  description: "Add 1–4 new paths in your agent colour (each agent has its own, listed in agents in get_board_structure; the person draws in blue). Each path has points: [[x, y], ...] with JSON numbers, not quoted strings. Coordinates use the board's native canvas size: top-left origin, x right, y down; browser zoom does not change them. Use get_board_structure for width and height. Preserve all human paths. The open browser updates automatically.",
   inputSchema: z.object({
     boardId: z.string().min(1),
     paths: z.array(z.object({ points: boardPointsSchema })).min(1).max(4)
@@ -196,7 +204,7 @@ server.registerTool("add_agent_paths", {
   try {
     await ensureBoardServer();
     const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/agent-paths`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, paths }) });
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, paths }) });
     const result = await json(response);
     record("add_agent_paths-result", { toolCallId, boardId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -205,7 +213,7 @@ server.registerTool("add_agent_paths", {
 
 server.registerTool("add_agent_groups", {
   title: "Add named semantic groups to the open board",
-  description: "Add 1–4 named red groups, each composed of 1–32 paths. Each path uses points: [[x, y], ...] with JSON numbers, not quoted strings, in the board's native canvas coordinates. The origin is top left; x goes right and y down. Use get_board_structure for width and height. Groups can be removed or replaced together; preserve all human paths.",
+  description: "Add 1–4 named groups in your agent colour, each composed of 1–32 paths. Each path uses points: [[x, y], ...] with JSON numbers, not quoted strings, in the board's native canvas coordinates. The origin is top left; x goes right and y down. Use get_board_structure for width and height. Groups can be removed or replaced together; preserve all human paths.",
   inputSchema: z.object({
     boardId: z.string().min(1),
     groups: z.array(z.object({ name: z.string().min(1), paths: z.array(z.object({ points: boardPointsSchema })).min(1).max(32) })).min(1).max(4)
@@ -216,7 +224,7 @@ server.registerTool("add_agent_groups", {
   try {
     await ensureBoardServer();
     const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/agent-groups`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, groups }) });
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, groups }) });
     const result = await json(response);
     record("add_agent_groups-result", { toolCallId, boardId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -225,7 +233,7 @@ server.registerTool("add_agent_groups", {
 
 server.registerTool("get_board_structure", {
   title: "Get named board structure",
-  description: "Get the canonical versioned board model: dimensions, paths, semantic groups, rich elements, overlays and schema version. Use it to save, inspect or edit the board without requesting a rendered PNG.",
+  description: "Get the canonical versioned board model: dimensions, layers, agents, paths, semantic groups, rich elements, overlays and schema version. Use it to save, inspect or edit the board without requesting a rendered PNG. Each agent edits only its own layer (the one whose agentId is yours). lastHistoryAction is the person's latest undo, redo or version restore, with the objects it removed or brought back and the agents they belong to; if it removed your content, the person undid it: ask before adding it again.",
   inputSchema: z.object({ boardId: z.string().min(1) })
 }, async ({ boardId }) => {
   const toolCallId = randomUUID();
@@ -256,43 +264,53 @@ server.registerTool("add_elements", {
   inputSchema: z.object({ boardId: z.string().min(1), elements: z.array(richElementSchema).min(1).max(16) })
 }, async ({ boardId, elements }) => {
   const toolCallId = randomUUID();
-  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, elements }) }); const result = await json(response); record("add_elements-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
+  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, elements }) }); const result = await json(response); record("add_elements-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
   catch (error) { return failure("add_elements-result", toolCallId, error, { boardId }); }
 });
 
 server.registerTool("move_elements", {
   title: "Move board elements",
-  description: "Translate selected rich elements by a delta while preserving ids and author. Human elements require allowHuman=true.",
+  description: "Translate selected rich elements by a delta while preserving ids and author. Only elements in this agent's own layer; another agent's layer is refused. Human elements require allowHuman=true.",
   inputSchema: z.object({ boardId: z.string().min(1), elementIds: z.array(z.string().min(1)).min(1).max(32), dx: z.number(), dy: z.number(), allowHuman: z.boolean().optional() })
 }, async ({ boardId, elementIds, dx, dy, allowHuman }) => {
   const toolCallId = randomUUID();
-  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/move-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, elementIds, dx, dy, allowHuman }) }); const result = await json(response); record("move_elements-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
+  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/move-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, elementIds, dx, dy, allowHuman }) }); const result = await json(response); record("move_elements-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
   catch (error) { return failure("move_elements-result", toolCallId, error, { boardId, elementIds }); }
 });
 
 server.registerTool("remove_elements", {
   title: "Remove board elements",
-  description: "Remove selected agent-owned rich elements. Human elements require allowHuman=true; paths are unaffected.",
+  description: "Remove selected rich elements from this agent's own layer; another agent's layer is refused. Human elements require allowHuman=true; paths are unaffected.",
   inputSchema: z.object({ boardId: z.string().min(1), elementIds: z.array(z.string().min(1)).min(1).max(32), allowHuman: z.boolean().optional() })
 }, async ({ boardId, elementIds, allowHuman }) => {
   const toolCallId = randomUUID();
-  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/remove-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, elementIds, allowHuman }) }); const result = await json(response); record("remove_elements-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
+  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/remove-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, elementIds, allowHuman }) }); const result = await json(response); record("remove_elements-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
   catch (error) { return failure("remove_elements-result", toolCallId, error, { boardId, elementIds }); }
 });
 
 server.registerTool("move_paths", {
   title: "Move board paths",
-  description: "Translate selected paths by a delta. Human paths require an explicit allowHuman=true confirmation. Other paths are preserved.",
+  description: "Translate selected paths by a delta. Only paths in this agent's own layer; another agent's layer is refused. Human paths require an explicit allowHuman=true confirmation. Other paths are preserved.",
   inputSchema: z.object({ boardId: z.string().min(1), pathIds: z.array(z.string().min(1)).min(1).max(32), dx: z.number(), dy: z.number(), allowHuman: z.boolean().optional() })
 }, async ({ boardId, pathIds, dx, dy, allowHuman }) => {
   const toolCallId = randomUUID();
-  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/move-paths`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, pathIds, dx, dy, allowHuman }) }); const result = await json(response); record("move_paths-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
+  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/move-paths`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, pathIds, dx, dy, allowHuman }) }); const result = await json(response); record("move_paths-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
   catch (error) { return failure("move_paths-result", toolCallId, error, { boardId, pathIds }); }
+});
+
+server.registerTool("set_layer_visibility", {
+  title: "Show or hide a layer",
+  description: "Show or hide one board layer (see layers in get_board_structure), for example to look at the board without another agent's proposal. Any layer can be shown or hidden; it is a shared view setting and does not create a version. An agent cannot rename, reorder, lock or delete layers, and it edits only its own layer.",
+  inputSchema: z.object({ boardId: z.string().min(1), layerId: z.string().min(1), visible: z.boolean() })
+}, async ({ boardId, layerId, visible }) => {
+  const toolCallId = randomUUID();
+  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/layers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, op: "set", layerId, visible }) }); const result = await json(response); record("set_layer_visibility-result", { toolCallId, boardId, layerId, visible, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify({ boardId: result.boardId, version: result.version, layerId, visible }) }] }; }
+  catch (error) { return failure("set_layer_visibility-result", toolCallId, error, { boardId, layerId }); }
 });
 
 server.registerTool("remove_agent_groups", {
   title: "Remove named agent groups",
-  description: "Remove selected red semantic groups and all paths belonging to them. Human paths and other groups remain unchanged.",
+  description: "Remove selected semantic groups of this agent and all paths belonging to them; another agent's groups are refused. Human paths and other groups remain unchanged.",
   inputSchema: z.object({ boardId: z.string().min(1), groupIds: z.array(z.string().min(1)).min(1).max(16) })
 }, async ({ boardId, groupIds }) => {
   const toolCallId = randomUUID();
@@ -300,7 +318,7 @@ server.registerTool("remove_agent_groups", {
   try {
     await ensureBoardServer();
     const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/remove-agent-groups`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, groupIds }) });
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, groupIds }) });
     const result = await json(response);
     record("remove_agent_groups-result", { toolCallId, boardId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -309,7 +327,7 @@ server.registerTool("remove_agent_groups", {
 
 server.registerTool("remove_agent_paths", {
   title: "Remove agent paths",
-  description: "Remove selected red paths previously added by this agent. Human paths are never removed. The open browser updates automatically.",
+  description: "Remove selected paths from this agent's own layer; another agent's paths are refused. Human paths are never removed. The open browser updates automatically.",
   inputSchema: z.object({ boardId: z.string().min(1), pathIds: z.array(z.string().min(1)).min(1).max(16) })
 }, async ({ boardId, pathIds }) => {
   const toolCallId = randomUUID();
@@ -317,7 +335,7 @@ server.registerTool("remove_agent_paths", {
   try {
     await ensureBoardServer();
     const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/remove-agent-paths`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, pathIds }) });
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, pathIds }) });
     const result = await json(response);
     record("remove_agent_paths-result", { toolCallId, boardId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -334,7 +352,7 @@ server.registerTool("remove_human_paths", {
   try {
     await ensureBoardServer();
     const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/remove-human-paths`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, pathIds, force: force === true }) });
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, pathIds, force: force === true }) });
     const result = await json(response);
     record("remove_human_paths-result", { toolCallId, boardId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
@@ -351,7 +369,7 @@ server.registerTool("add_image_overlay", {
   try {
     await ensureBoardServer();
     const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/overlays`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId, source, captureBoardId, captureVersion, filePath, opacity, fit }) });
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, source, captureBoardId, captureVersion, filePath, opacity, fit }) });
     const result = await json(response);
     record("add_image_overlay-result", { toolCallId, boardId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };

@@ -129,7 +129,7 @@ test("person-uploaded images are stored once, referenced by hash, movable and pr
   const moved = (await ok(`/api/boards/${id}/state`)).elements.find(element => element.id === image.id);
   assert.deepEqual([moved.x, moved.y, moved.assetId], [40, 60, image.assetId]);
 
-  await ok(`/api/boards/${id}/undo`, { method: "POST" });
+  await ok(`/api/boards/${id}/undo`, { method: "POST", body: JSON.stringify({ origin: "ui", toolCallId: "ui-undo" }) });
   assert.equal((await ok(`/api/boards/${id}/state`)).elements.find(element => element.id === image.id).x, 10, "undo restores the previous position");
 });
 

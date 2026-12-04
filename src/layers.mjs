@@ -1,4 +1,4 @@
-// Board layers: an ordered list (bottom to top) of { id, name, visible, locked, agent? }.
+// Board layers: an ordered list (bottom to top) of { id, name, visible, locked, agent?, agentId? }.
 // Every path and element carries a layerId and a z (order inside its layer).
 export const AGENT_LAYER_ID = "l-agente";
 
@@ -29,6 +29,12 @@ export function normalizeLayers(state) {
     if (!ids.has(object.layerId)) object.layerId = object.author === "agent" && ids.has(AGENT_LAYER_ID) ? AGENT_LAYER_ID : state.layers[0].id;
     if (!Number.isFinite(object.z)) object.z = next++;
   }
+  // Agent layers from before agents had an identity hold the unidentified agent's content.
+  for (const layer of state.layers) if (layer.agent && !layer.agentId) {
+    layer.agentId = UNIDENTIFIED_AGENT.id;
+    if (layer.name === "Agente") layer.name = UNIDENTIFIED_AGENT.label;
+  }
+  if (!Array.isArray(state.agents)) state.agents = [];
   if (!Number.isInteger(state.nextLayerNumber)) state.nextLayerNumber = state.layers.length;
   return state;
 }
@@ -41,11 +47,75 @@ export function maxZ(state) {
 
 export const layerById = (board, layerId) => (board.layers ?? []).find(layer => layer.id === layerId);
 
-// The agent always writes to its own layer, created on top the first time.
-export function agentLayer(board) {
-  let layer = (board.layers ?? []).find(item => item.agent) ?? layerById(board, AGENT_LAYER_ID);
-  if (!layer) { layer = { id: AGENT_LAYER_ID, name: "Agente", visible: true, locked: false, agent: true }; board.layers.push(layer); }
+// Who wrote agent content. The MCP server sends { id, label } (client plus session name or short
+// session id); anything missing or malformed, and everything written before agents had an identity,
+// belongs to the unidentified agent.
+export const UNIDENTIFIED_AGENT = Object.freeze({ id: "unidentified", label: "Agente sin identificar" });
+const AGENT_ID = /^[A-Za-z0-9._:-]{1,80}$/;
+export function normalizeAgent(agent) {
+  if (!agent || typeof agent.id !== "string" || !AGENT_ID.test(agent.id) || agent.id === UNIDENTIFIED_AGENT.id) return { ...UNIDENTIFIED_AGENT };
+  const label = typeof agent.label === "string" && agent.label.trim() ? agent.label.trim().replace(/\s+/g, " ").slice(0, 80) : agent.id;
+  return { id: agent.id, label };
+}
+export const agentIdOf = object => object?.agentId ?? UNIDENTIFIED_AGENT.id;
+
+// Each actor has a colour: the person blue, the unidentified agent red, and every identified agent the next
+// colour of the palette that no other agent of the board has, in the order they join (so the first one is
+// red, as agents were before). Blue is kept for the person. It is the default for new content; a colour the
+// agent asks for is kept, and content already drawn keeps the colour it was drawn with.
+export const HUMAN_COLOR = "#2459a6";
+export const AGENT_PALETTE = Object.freeze(["#cf3b46", "#7c3aed", "#e07a10", "#1f9d55", "#c026a3", "#8a5a2b", "#d9488f", "#5b6b00"]);
+const UNIDENTIFIED_COLOR = AGENT_PALETTE[0];
+function assignColor(board, who) {
+  if (who.id === UNIDENTIFIED_AGENT.id) return UNIDENTIFIED_COLOR;
+  const taken = new Set(board.agents.filter(item => item.id !== who.id && item.color).map(item => item.color));
+  return AGENT_PALETTE.find(color => !taken.has(color)) ?? AGENT_PALETTE[board.agents.findIndex(item => item.id === who.id) % AGENT_PALETTE.length];
+}
+// An agent's paths drawn before it had a colour carry the red all agents used, so the colour no longer told
+// who drew them. Paths never had a chosen colour (only elements can ask for one), so they take the agent's.
+// Elements keep theirs: their red may have been chosen.
+export function recolorAgentPaths(board) {
+  const colors = new Map((board.agents ?? []).filter(item => item.id !== UNIDENTIFIED_AGENT.id && item.color).map(item => [item.id, item.color]));
+  for (const path of board.paths ?? []) if (path.author === "agent" && path.color === UNIDENTIFIED_COLOR && colors.has(path.agentId)) path.color = colors.get(path.agentId);
+}
+// The colour of an agent of the board (assigned when it joined); red when the board does not know it.
+export function agentColor(board, agentId) {
+  return (board.agents ?? []).find(item => item.id === agentId)?.color ?? UNIDENTIFIED_COLOR;
+}
+
+// Every agent writes to its own layer, created on top the first time it writes (the agent that
+// creates the board gets its layer at creation, so it comes first). board.agents lists the agents
+// in the order they joined, each with its colour.
+export function agentLayer(board, agent) {
+  const who = normalizeAgent(agent);
+  if (!Array.isArray(board.agents)) board.agents = [];
+  let known = board.agents.find(item => item.id === who.id);
+  if (known) known.label = who.label; else { known = { ...who }; board.agents.push(known); }
+  // Agents that joined before colours existed get theirs the next time they write, in join order.
+  for (const item of board.agents) if (!item.color) item.color = assignColor(board, item);
+  recolorAgentPaths(board);
+  let layer = (board.layers ?? []).find(item => item.agent && (item.agentId ?? UNIDENTIFIED_AGENT.id) === who.id);
+  if (!layer) {
+    const base = who.id === UNIDENTIFIED_AGENT.id ? AGENT_LAYER_ID : `l-agente-${who.id.replace(/[^A-Za-z0-9_-]+/g, "-")}`;
+    let id = base;
+    for (let n = 2; layerById(board, id); n += 1) id = `${base}-${n}`;
+    // Locked for the person from the start, so the agent's content is not moved or deleted by accident; the
+    // person can unlock it. The lock does not bind the agent, which still writes in its own layer.
+    layer = { id, name: who.label, visible: true, locked: true, agent: true, agentId: who.id };
+    board.layers.push(layer);
+  }
   return layer;
+}
+
+// Agent content per agent, in the order the agents joined the board; unidentified content last.
+export function agentBreakdown(board) {
+  const counts = new Map();
+  for (const object of [...(board.paths ?? []), ...(board.elements ?? [])]) if (object.author === "agent") counts.set(agentIdOf(object), (counts.get(agentIdOf(object)) ?? 0) + 1);
+  const labels = new Map((board.agents ?? []).map(agent => [agent.id, agent.label]));
+  const order = (board.agents ?? []).map(agent => agent.id).filter(agentId => agentId !== UNIDENTIFIED_AGENT.id);
+  for (const agentId of counts.keys()) if (agentId !== UNIDENTIFIED_AGENT.id && !order.includes(agentId)) order.push(agentId);
+  order.push(UNIDENTIFIED_AGENT.id);
+  return order.filter(agentId => counts.has(agentId)).map(agentId => ({ id: agentId, label: agentId === UNIDENTIFIED_AGENT.id ? UNIDENTIFIED_AGENT.label : labels.get(agentId) ?? agentId, count: counts.get(agentId), color: agentColor(board, agentId) }));
 }
 
 // Where the person's new content goes when the UI does not say: the topmost unlocked layer that is not the agent's.

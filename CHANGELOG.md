@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.16.0 — 2026-12-04
+
+Removes the `undo_board` and `redo_board` tools, an incompatible change for anyone using them; released as a minor version while VCB is 0.x.
+
+- **Every agent is identified.** With each write the MCP server sends the client (from `initialize`) and the short session id, e.g. `claude-code:2ab3c4d5`, shown as "Claude Code · 2ab3c4d5". Claude Code does not pass the session name; `VCB_AGENT_NAME` puts a name in the label without changing the id. Without a session variable the id is the process's own. Paths, elements and groups carry `agentId`; the structure lists `agents`.
+- **One layer per agent**: the board creator's from creation, the others on top in the order they join. Older content, and anything written without an identity, belongs to "Agente sin identificar" (older "Agente" layers are renamed so when read).
+- **Every actor has a colour.** The person is blue; each identified agent gets the next free colour of a palette without blue (the first keeps the old red); unidentified content stays red. It is the default for new content; a colour the agent asks for is kept. An agent's paths drawn before it had a colour take its colour; elements keep theirs. Layer rows, the Agents pill and the index cards show each actor in its colour.
+- **An agent edits only its own layer.** Moving, removing, resizing or ordering anything in another agent's layer is refused, and nothing can be moved into it. The person's content still needs `allowHuman` (or `force`). New tool `set_layer_visibility`: an agent can show or hide any layer; renaming, reordering, locking and deleting layers stay with the UI.
+- **The person does not write in agent layers**: no drawing, shapes or images, and nothing moved into them; the panel will not activate them. Agent layers start **locked** for the person, who can unlock one for a one-off change to the agent's content; the lock does not bind the agent.
+- **Undo, redo and restoring a version belong to the person.** The `undo_board` and `redo_board` tools are gone and those routes require the UI origin. An agent takes back its own content with the remove tools.
+- **Undo record for agents.** Every undo, redo or restore leaves an entry that survives history branches: versions, the objects that disappeared, reappeared or changed, and whose they are. `get_board_history` returns it as `actions` and `get_board_structure` the latest as `lastHistoryAction`.
+- **Fix: after an undo, the next edit reused the undone version's number** and overwrote its saved state. It now takes a number never used; restoring keeps the current history.
+- **Fix: the page got stuck on a stale state when its event stream died** (still "open" but receiving nothing), so lock and eye clicks kept sending the same value. The server pings every stream every 15 s, the page reconnects after 40 s of silence and reloads the state after each of its own changes.
+- **Panel.** The Author (User/Agent) filter is gone: each author is shown or hidden with its layer's eye. The grid gets its own section under View ("Mostrar cuadrícula" and "Cuadrícula «pegajosa»"). An unlocked layer shows a grey padlock. The Agents pill breaks content down per agent.
+- **`/boards` index.** Each card gives one total, "N elementos", and names the agents that took part; the filter also matches agents.
+
 ## 0.15.0 — 2026-12-04
 
 - **Layers.** Every board has ordered layers (bottom to top) with a name, visibility and a lock; every path, shape, text and image belongs to a layer and has an order inside it. The Layers panel (eye, lock, click to activate, double click to rename, up/down, drag to reorder, delete, + Layer) replaces the Images and Drawings toggles.

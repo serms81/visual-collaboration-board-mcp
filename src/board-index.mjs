@@ -1,5 +1,7 @@
 // Server-rendered index of the loaded boards, served at /boards. Every value taken from a board is escaped,
 // because titles come from text written by the person or the agent.
+import { agentBreakdown } from "./layers.mjs";
+
 const escape = value => String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 
 // The title is the largest text on the board (the topmost on a tie). One- or two-character texts,
@@ -15,7 +17,7 @@ export function boardSummary(board, modifiedAt) {
   const count = author => (board.paths ?? []).filter(path => path.author === author).length + (board.elements ?? []).filter(element => element.author === author).length;
   return {
     id: board.id, title: boardTitle(board), width: board.width, height: board.height, version: board.version,
-    human: count("human"), agent: count("agent"),
+    human: count("human"), agent: count("agent"), agents: agentBreakdown(board),
     images: (board.elements ?? []).filter(element => element.type === "image").length,
     overlays: (board.overlays ?? []).length,
     modifiedAt: modifiedAt ?? null,
@@ -29,11 +31,14 @@ export function renderBoardIndex(summaries) {
   const cards = sorted.map(board => {
     const title = board.title ?? "Sin título";
     const extras = [board.images ? `${board.images} imagen${board.images === 1 ? "" : "es"}` : "", board.overlays ? `${board.overlays} overlay${board.overlays === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
-    return `<li class="card" data-search="${escape(`${title} ${board.id}`.toLowerCase())}"><a href="/boards/${encodeURIComponent(board.id)}">`
+    // One total (paths plus elements); the agents are named, not counted.
+    const total = board.human + board.agent;
+    const agents = (board.agents ?? []).map(agent => `<span class="agent" title="${escape(agent.id)}" style="color:${escape(agent.color)}">${escape(agent.label)}</span>`).join(" · ");
+    return `<li class="card" data-search="${escape(`${title} ${board.id} ${(board.agents ?? []).map(agent => `${agent.label} ${agent.id}`).join(" ")}`.toLowerCase())}"><a href="/boards/${encodeURIComponent(board.id)}">`
       + `<div class="thumb" style="aspect-ratio:${board.width}/${board.height}"><img src="/api/boards/${encodeURIComponent(board.id)}/svg" alt="" loading="lazy" decoding="async"></div>`
       + `<div class="body"><strong class="${board.title ? "" : "untitled"}">${escape(title)}</strong>`
       + `<span class="meta">${escape(board.id)} · ${board.width}×${board.height} · v${board.version}</span>`
-      + `<span class="meta">${escape(date(board.modifiedAt))} · <span class="human">persona ${board.human}</span> · <span class="agent">agente ${board.agent}</span>${extras ? ` · ${escape(extras)}` : ""}</span></div></a></li>`;
+      + `<span class="meta">${escape(date(board.modifiedAt))} · ${total} elemento${total === 1 ? "" : "s"}${agents ? ` · ${agents}` : ""}${extras ? ` · ${escape(extras)}` : ""}</span></div></a></li>`;
   }).join("");
   return `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Boards · VCB</title>
 <style>:root{color-scheme:light;font:15px/1.4 system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;background:#eef2f7;color:#17243a}main{max-width:1400px;margin:0 auto;padding:18px}h1{font-size:1.45rem;margin:0 0 3px}.intro{margin:0 0 14px;color:#53657d}.bar{display:flex;gap:10px;align-items:center;margin:0 0 16px}.bar input{flex:1;max-width:420px;padding:8px 10px;border:1px solid #aebdce;border-radius:7px;font:inherit}.count{color:#53657d}.grid{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}.card a{display:flex;flex-direction:column;height:100%;background:#fff;border:1px solid #ccd7e5;border-radius:10px;overflow:hidden;color:inherit;text-decoration:none;transition:box-shadow .15s,border-color .15s}.card a:hover,.card a:focus{border-color:#3972ba;box-shadow:0 4px 18px #12233c22;outline:none}.thumb{background:#fff;border-bottom:1px solid #e5ebf2;display:flex;align-items:center;justify-content:center;max-height:220px;overflow:hidden}.thumb img{width:100%;height:100%;object-fit:contain;display:block}.body{display:flex;flex-direction:column;gap:3px;padding:10px 12px}.body strong{font-size:.98rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.untitled{color:#7b8ba0;font-weight:600;font-style:italic}.meta{font-size:.82rem;color:#53657d}.human{color:#2459a6}.agent{color:#cf3b46}.empty{color:#53657d}[hidden]{display:none!important}</style></head>

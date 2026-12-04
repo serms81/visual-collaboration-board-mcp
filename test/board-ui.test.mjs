@@ -38,6 +38,10 @@ test("rich editing, canonical structure, SVG and version recovery", async () => 
   const svg = await request(`/api/boards/${id}/svg`, { expectText: true });
   assert.match(svg, /data-element-id="e-2"/);
   assert.match(svg, /<text/);
+  // The agent's layer starts locked for the person; unlocking it (not a version) lets the UI move its content.
+  const lockedMove = await fetch(`${base}/api/boards/${id}/move-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "ui", toolCallId: "test-locked-move", elementIds: ["e-2"], dx: 10, dy: 5 }) });
+  assert.equal(lockedMove.status, 400);
+  await post(`/api/boards/${id}/layers`, { origin: "ui", toolCallId: "test-unlock", op: "set", layerId: "l-agente", locked: false });
   const moved = await post(`/api/boards/${id}/move-elements`, { origin: "ui", toolCallId: "test-move", elementIds: ["e-2"], dx: 10, dy: 5 });
   assert.equal(moved.version, 3);
   const removed = await post(`/api/boards/${id}/remove-elements`, { origin: "ui", toolCallId: "test-remove", elementIds: ["e-3"] });
@@ -54,7 +58,8 @@ test("rich editing, canonical structure, SVG and version recovery", async () => 
   assert.equal(noRedo.status, 409);
   const restored = await post(`/api/boards/${id}/restore-version`, { origin: "ui", toolCallId: "test-restore", version: 1 });
   assert.equal(restored.restoredVersion, 1);
-  assert.equal(restored.version, 5);
+  // The branch edit after the undo is version 5, not a second version 4 (4 was the undone one), so this is 6.
+  assert.equal(restored.version, 6);
   const recovered = await request(`/api/boards/${id}/state`);
   assert.equal(recovered.elements.length, 4);
   assert.equal(recovered.elements.find(element => element.id === "e-2").x, 60);
@@ -63,7 +68,9 @@ test("rich editing, canonical structure, SVG and version recovery", async () => 
 test("served UI exposes collaboration controls and canvas capture route", async () => {
   const created = await post("/api/boards", { origin: "mcp", toolCallId: "test-ui", width: 640, height: 400 });
   const html = await request(`/boards/${created.boardId}`, { expectText: true });
-  for (const marker of ["zoom-in", "select-mode", "data-create", "addHumanElement", "layer-list", "add-layer", "orderedObjects", "Traer al frente", "Mover a capa", "show-human", "show-agent", "undo", "redo", "Deshaciendo", "historyCursor", "canvas-capture", "connection-alert", "connectionFailure", "Conexión perdida", "No cierres la pestaña", "delete-dialog", "delete-confirm", "delete-cancel", "add-image", "image-file", "uploadImage", "zoom-fit", "fitZoom", "image-menu", "contextmenu", "update-elements", "handleAt", "resizeRect", "Cubrir el board", "Restaurar proporción"]) assert.match(html, new RegExp(marker.replace("-", "\\-")));
+  for (const marker of ["zoom-in", "select-mode", "data-create", "addHumanElement", "layer-list", "add-layer", "orderedObjects", "Traer al frente", "Mover a capa", "show-grid", "snap-grid", "Mostrar cuadrícula", "Cuadrícula «pegajosa»", "undo", "redo", "Deshaciendo", "historyCursor", "canvas-capture", "connection-alert", "connectionFailure", "Conexión perdida", "No cierres la pestaña", "delete-dialog", "delete-confirm", "delete-cancel", "add-image", "image-file", "uploadImage", "zoom-fit", "fitZoom", "image-menu", "contextmenu", "update-elements", "handleAt", "resizeRect", "Cubrir el board", "Restaurar proporción"]) assert.match(html, new RegExp(marker.replace("-", "\\-")));
+  // Showing or hiding each author is the eye of its layer; the old per-author filter is gone.
+  for (const gone of ["show-human", "show-agent", ">Autor<", ">Ajuste<"]) assert.equal(html.includes(gone), false, `${gone} should be gone`);
 });
 
 test("/boards is a navigable index with escaped titles, and / redirects to it", async () => {

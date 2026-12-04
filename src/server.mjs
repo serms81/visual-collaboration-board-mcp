@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { renderPng } from "./png.mjs";
 import { renderSvg } from "./svg.mjs";
 import { boardSummary, renderBoardIndex } from "./board-index.mjs";
-import { normalizeLayers, agentLayer, defaultHumanLayer, layerById, maxZ } from "./layers.mjs";
+import { normalizeLayers, agentLayer, agentColor, HUMAN_COLOR, normalizeAgent, defaultHumanLayer, layerById, maxZ } from "./layers.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const evidenceDir = process.env.VCB_DATA_DIR ?? join(here, "..", "data");
@@ -44,6 +44,12 @@ function emitBoardChange(board, event) {
   for (const subscriber of board.subscribers) subscriber.write(`event: board-change\ndata: ${JSON.stringify(payload)}\n\n`);
   for (const listener of changeListeners) listener(payload);
 }
+// A ping on every event stream every 15 s (VCB_PING_MS, for tests): the page treats 40 s of silence as a dead
+// stream and reconnects, because a stream can die without the browser noticing. unref() keeps it from holding
+// the process open.
+setInterval(() => {
+  for (const board of boards.values()) for (const subscriber of board.subscribers) subscriber.write("event: ping\ndata: {}\n\n");
+}, Number(process.env.VCB_PING_MS) || 15_000).unref();
 function pngDimensions(bytes) {
   if (!Buffer.isBuffer(bytes) || bytes.length < 24 || !bytes.subarray(0, 8).equals(pngSignature)) throw new Error("Expected a PNG image");
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
@@ -87,13 +93,30 @@ function persistCurrent(board) {
   value.overlays = board.overlays.map(({ id, opacity, fit, image, bytes }) => ({ id, opacity, fit, image, data: bytes?.toString("base64") ?? null }));
   writeFileSync(join(evidenceDir, "boards", `${board.id}.json`), JSON.stringify(value, null, 2) + "\n");
 }
+// The highest version number this board has saved, including versions an undo left out of the branch.
+function highestSavedVersion(board) {
+  let highest = board.version;
+  for (const version of board.historyVersions ?? []) if (version > highest) highest = version;
+  try {
+    for (const name of readdirSync(join(evidenceDir, "states"))) {
+      const match = name.startsWith(`${board.id}-v`) && name.match(/-v(\d+)\.json$/);
+      if (match && Number(match[1]) > highest) highest = Number(match[1]);
+    }
+  } catch {}
+  return highest;
+}
 function snapshot(board, { trackHistory = true, writeState = true } = {}) {
   if (trackHistory) {
+    if (!Number.isInteger(board.highestVersion)) board.highestVersion = highestSavedVersion(board);
     if (!Array.isArray(board.historyVersions)) { board.historyVersions = [board.version]; board.historyCursor = 0; }
     else if (board.historyVersions[board.historyCursor] !== board.version) {
+      // A new edit. After an undo the board is back at an older number, so the edit would reuse the number
+      // of the version that was undone and overwrite its saved state; it takes a number never used instead.
+      if (board.version <= board.highestVersion) board.version = board.highestVersion + 1;
       board.historyVersions = board.historyVersions.slice(0, (board.historyCursor ?? board.historyVersions.length - 1) + 1);
       board.historyVersions.push(board.version); board.historyCursor = board.historyVersions.length - 1;
     }
+    board.highestVersion = Math.max(board.highestVersion, board.version);
   }
   const { capture, subscribers, ...value } = board;
   value.overlays = board.overlays.map(({ id, opacity, fit, image, bytes }) => ({ id, opacity, fit, image, data: bytes?.toString("base64") ?? null }));
@@ -135,34 +158,51 @@ function snapElement(board, element) {
   if (Number.isFinite(snapped.height)) snapped.height = Math.max(board.grid.size, snapCoordinate(board, snapped.height));
   return snapped;
 }
-// The layer for new content: the agent always writes to its own layer; the person to the layer the UI
-// names (which must exist and be unlocked) or, if none, the topmost unlocked layer that is not the agent's.
-function resolveLayer(board, author, layerId) {
-  if (author === "agent") return agentLayer(board).id;
+// The layer for new content: each agent always writes to its own layer; the person to the layer the UI
+// names (which must exist, be unlocked and not be an agent's) or, if none, the topmost unlocked layer that is
+// not an agent's. An agent's layer holds only that agent's content.
+function resolveLayer(board, author, layerId, agent) {
+  if (author === "agent") return agentLayer(board, agent).id;
   if (layerId === undefined || layerId === null || layerId === "") {
     const layer = defaultHumanLayer(board);
-    if (!layer || layer.locked) throw new Error("Every layer is locked");
+    if (!layer || layer.agent) throw new Error("There is no layer of the person's: add one");
+    if (layer.locked) throw new Error("Every layer is locked");
     return layer.id;
   }
   const layer = layerById(board, layerId);
   if (!layer) throw new Error(`Layer ${layerId} not found`);
+  if (layer.agent) throw new Error(`Layer ${layer.name} belongs to an agent; only that agent writes in it`);
   if (layer.locked) throw new Error(`Layer ${layer.name} is locked`);
   return layer.id;
+}
+// An agent edits only its own layer: another agent's layer is out of its reach, and anything in the
+// person's layers needs allowHuman=true (which needs the person's confirmation), as before.
+function assertAgentScope(board, input, objects, targetLayer = null) {
+  if (input.origin !== "mcp") return;
+  const me = normalizeAgent(input.agent).id;
+  const othersLayer = layer => layer?.agent && (layer.agentId ?? "unidentified") !== me;
+  for (const object of objects) {
+    const layer = layerById(board, object.layerId);
+    if (othersLayer(layer)) throw new Error(`${object.id} is in «${layer.name}», another agent's layer; an agent edits only its own layer`);
+    if (!layer?.agent && input.allowHuman !== true) throw new Error(`${object.id} is in the person's layer «${layer?.name ?? object.layerId}»; editing it requires allowHuman=true`);
+  }
+  if (othersLayer(targetLayer)) throw new Error(`«${targetLayer.name}» is another agent's layer; an agent edits only its own layer`);
 }
 function assertUnlocked(board, objects) {
   for (const object of objects) { const layer = layerById(board, object.layerId); if (layer?.locked) throw new Error(`Layer ${layer.name} is locked`); }
 }
 function addPath(board, author, points, toolCallId = null, metadata = {}, beforeSnapshot = null) {
   const prefix = author === "human" ? "h" : "a";
-  const { layerId: requestedLayer, ...rest } = metadata;
-  const layerId = resolveLayer(board, author, requestedLayer);
+  const { layerId: requestedLayer, agent, ...rest } = metadata;
+  const layerId = resolveLayer(board, author, requestedLayer, agent);
+  const agentId = author === "agent" ? normalizeAgent(agent).id : undefined;
   board.nextPathNumber[author] += 1;
   const id = `${prefix}-${board.nextPathNumber[author]}`;
-  const path = { id, author, color: author === "human" ? "#2459a6" : "#cf3b46", width: 5, points, ...rest, layerId, z: maxZ(board) + 1 };
+  const path = { id, author, ...(agentId && { agentId }), color: author === "human" ? HUMAN_COLOR : agentColor(board, agentId), width: 5, points, ...rest, layerId, z: maxZ(board) + 1 };
   board.paths.push(path); board.version += 1; board.capture = null;
   beforeSnapshot?.(path);
   snapshot(board);
-  const event = record("path-added", { boardId: board.id, version: board.version, id, author, toolCallId,
+  const event = record("path-added", { boardId: board.id, version: board.version, id, author, ...(agentId && { agentId }), toolCallId,
     pointCount: points.length, humanIds: board.paths.filter(p => p.author === "human").map(p => p.id),
     agentIds: board.paths.filter(p => p.author === "agent").map(p => p.id) });
   emitBoardChange(board, event);
@@ -206,6 +246,27 @@ function loadBoards() {
 }
 loadBoards();
 
+// Undo, redo and restoring a version leave an entry in board.historyLog, which survives new history
+// branches: who did it (always the person), the versions, and which objects disappeared, reappeared or
+// changed, with the agent each belongs to. Agents read it in get_board_history and, the last one, in
+// get_board_structure, so they learn when the person undid their work.
+function objectsById(board) {
+  return new Map([...(board.paths ?? []).map(object => ["path", object]), ...(board.elements ?? []).map(object => ["element", object])].map(([kind, object]) => [object.id, { kind, object }]));
+}
+function logHistoryAction(board, action, before, fromVersion, layersBefore) {
+  const after = objectsById(board);
+  const brief = ({ kind, object }) => ({ id: object.id, kind, author: object.author, ...(object.author === "agent" && { agentId: object.agentId ?? "unidentified" }), layerId: object.layerId });
+  const removed = [], reappeared = [], changed = [];
+  for (const [objectId, item] of before) {
+    const now = after.get(objectId);
+    if (!now) removed.push(brief(item)); else if (JSON.stringify(now.object) !== JSON.stringify(item.object)) changed.push(brief(now));
+  }
+  for (const [objectId, item] of after) if (!before.has(objectId)) reappeared.push(brief(item));
+  const agentIds = [...new Set([...removed, ...reappeared, ...changed].map(item => item.agentId).filter(Boolean))];
+  const entry = { at: new Date().toISOString(), action, by: "person", fromVersion, toVersion: board.version, removed, reappeared, changed, layersChanged: layersBefore !== JSON.stringify(board.layers), agentIds };
+  board.historyLog = [...(board.historyLog ?? []), entry].slice(-100);
+  return entry;
+}
 function applyHistoryVersion(board, version) {
   const filename = `${board.id}-v${version}.json`;
   if (!existsSync(join(evidenceDir, "states", filename))) throw new Error("Board version not found");
@@ -213,7 +274,7 @@ function applyHistoryVersion(board, version) {
   const subscribers = board.subscribers;
   const historyVersions = board.historyVersions;
   const historyCursor = board.historyCursor;
-  Object.assign(board, saved, { version: saved.version, historyVersions, historyCursor, capture: null, subscribers,
+  Object.assign(board, saved, { version: saved.version, historyVersions, historyCursor, historyLog: board.historyLog, highestVersion: board.highestVersion, agents: board.agents ?? saved.agents, capture: null, subscribers,
     overlays: (saved.overlays ?? []).map(({ id, opacity, fit, image, data }) => ({ id, opacity, fit, image, bytes: data ? Buffer.from(data, "base64") : Buffer.alloc(0) })) });
   persistCurrent(board);
 }
@@ -239,9 +300,12 @@ const server = createServer(async (req, res) => {
       if (!Number.isInteger(width) || !Number.isInteger(height) || width < 320 || height < 240 || width > 2400 || height > 1600) throw new Error("Board dimensions must be integers within 320..2400 × 240..1600");
       const id = `board-${randomUUID().slice(0, 8)}`;
       const board = { id, width, height, version: 0, grid: { size: 24, snap: false }, paths: [], elements: [], groups: [], nextPathNumber: { human: 0, agent: 0 }, nextElementNumber: 0, nextGroupNumber: 0, overlays: [], layers: [{ id: "l-dibujo", name: "Dibujo", visible: true, locked: false }], nextLayerNumber: 1, capture: null, subscribers: new Set() };
+      // The agent that creates the board gets the first agent layer, before anyone writes.
+      const creator = normalizeAgent(input.agent);
+      if (creator.id !== "unidentified") { agentLayer(board, creator); board.createdBy = creator.id; }
       boards.set(id, board); snapshot(board);
       const boardUrl = `${origin}/boards/${id}`;
-      record("board-created", { boardId: id, version: 0, toolCallId: input.toolCallId, url: boardUrl });
+      record("board-created", { boardId: id, version: 0, agentId: creator.id, toolCallId: input.toolCallId, url: boardUrl });
       return respondJson(res, 201, { boardId: id, url: boardUrl, version: 0, width, height });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
@@ -269,7 +333,7 @@ const server = createServer(async (req, res) => {
     record("board-closed", { boardId: id, version: board.version });
     return respondJson(res, 200, { boardId: id, closed: true });
   }
-  if (req.method === "GET" && action === "state") return respondJson(res, 200, { id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, historyVersions: board.historyVersions ?? [board.version], historyCursor: board.historyCursor ?? 0, layers: board.layers, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
+  if (req.method === "GET" && action === "state") return respondJson(res, 200, { id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, historyVersions: board.historyVersions ?? [board.version], historyCursor: board.historyCursor ?? 0, layers: board.layers, agents: board.agents ?? [], paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
   if (req.method === "POST" && action === "grid") {
     try {
       const input = await readJson(req);
@@ -285,17 +349,24 @@ const server = createServer(async (req, res) => {
   }
   if (req.method === "GET" && action === "history") {
     const versions = readdirSync(join(evidenceDir, "states")).filter(name => name.startsWith(`${id}-v`) && name.endsWith(".json")).map(name => Number(name.match(/-v(\d+)\.json$/)?.[1])).filter(Number.isInteger).sort((a, b) => a - b);
-    return respondJson(res, 200, { boardId: id, currentVersion: board.version, versions, historyVersions: board.historyVersions ?? versions, historyCursor: board.historyCursor ?? Math.max(0, versions.indexOf(board.version)) });
+    return respondJson(res, 200, { boardId: id, currentVersion: board.version, versions, historyVersions: board.historyVersions ?? versions, historyCursor: board.historyCursor ?? Math.max(0, versions.indexOf(board.version)), actions: board.historyLog ?? [] });
   }
   if (req.method === "POST" && (action === "undo" || action === "redo")) {
     try {
+      // Undo and redo move the whole board's history, whoever made the change, so they belong to the person.
+      // An agent takes back its own content with the remove tools, which only reach its own layer.
+      const raw = (await readBody(req, 10_000)).toString("utf8");
+      if ((raw ? JSON.parse(raw) : {}).origin !== "ui") throw new Error("Undo and redo belong to the person in the UI; an agent removes its own content with the remove tools");
       const historyVersions = board.historyVersions ?? [board.version];
       const cursor = board.historyCursor ?? historyVersions.length - 1;
       const nextCursor = action === "undo" ? cursor - 1 : cursor + 1;
       if (nextCursor < 0 || nextCursor >= historyVersions.length) return respondJson(res, 409, { error: action === "undo" ? "Nothing to undo" : "Nothing to redo", boardId: id, version: board.version, canUndo: cursor > 0, canRedo: cursor < historyVersions.length - 1 });
+      const before = objectsById(board), fromVersion = board.version, layersBefore = JSON.stringify(board.layers);
       board.historyCursor = nextCursor;
       applyHistoryVersion(board, historyVersions[nextCursor]);
-      const event = record(`board-${action}`, { boardId: id, version: board.version, historyCursor: nextCursor, toolCallId: req.headers["x-tool-call-id"] ?? null });
+      const entry = logHistoryAction(board, action, before, fromVersion, layersBefore);
+      persistCurrent(board);
+      const event = record(`board-${action}`, { boardId: id, version: board.version, historyCursor: nextCursor, fromVersion, agentIds: entry.agentIds, removed: entry.removed.length, reappeared: entry.reappeared.length, changed: entry.changed.length });
       emitBoardChange(board, event);
       return respondJson(res, 200, { boardId: id, version: board.version, historyCursor: nextCursor, canUndo: nextCursor > 0, canRedo: nextCursor < historyVersions.length - 1 });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
@@ -310,13 +381,19 @@ const server = createServer(async (req, res) => {
   if (req.method === "POST" && action === "restore-version") {
     try {
       const input = await readJson(req);
+      if (input.origin !== "ui") throw new Error("Restoring a version belongs to the person in the UI");
       if (!Number.isInteger(input.version) || input.version < 0) throw new Error("Expected a board version");
       const filename = `${id}-v${input.version}.json`;
       if (!existsSync(join(evidenceDir, "states", filename))) throw new Error("Board version not found");
       const saved = recoverMissingGroups(JSON.parse(readFileSync(join(evidenceDir, "states", filename), "utf8")));
-      const subscribers = board.subscribers; const restoredVersion = board.version + 1;
-      Object.assign(board, saved, { version: restoredVersion, capture: null, subscribers });
+      const subscribers = board.subscribers;
+      const before = objectsById(board), fromVersion = board.version, layersBefore = JSON.stringify(board.layers);
+      // The history (branch, cursor, highest number) stays the current one: restoring is a new edit on it.
+      Object.assign(board, saved, { version: board.version + 1, historyVersions: board.historyVersions, historyCursor: board.historyCursor, highestVersion: board.highestVersion, historyLog: board.historyLog, agents: board.agents ?? saved.agents, capture: null, subscribers });
       snapshot(board);
+      logHistoryAction(board, "restore", before, fromVersion, layersBefore);
+      persistCurrent(board);
+      const restoredVersion = board.version;
       const event = record("board-restored", { boardId: id, version: restoredVersion, restoredVersion: input.version, toolCallId: input.toolCallId ?? null });
       emitBoardChange(board, event);
       return respondJson(res, 200, { boardId: id, version: restoredVersion, restoredVersion: input.version });
@@ -343,7 +420,7 @@ const server = createServer(async (req, res) => {
       if (input.origin !== "mcp" || typeof input.toolCallId !== "string") throw new Error("Expected MCP tool origin");
       if (!Array.isArray(input.paths) || input.paths.length < 1 || input.paths.length > 4 || input.paths.some(p => !validPath(board, p.points))) throw new Error("Expected 1–4 valid paths");
       const beforeHuman = JSON.stringify(board.paths.filter(p => p.author === "human"));
-      const added = input.paths.map(p => addPath(board, "agent", p.points, input.toolCallId));
+      const added = input.paths.map(p => addPath(board, "agent", p.points, input.toolCallId, { agent: input.agent }));
       const humanPathsUnchanged = beforeHuman === JSON.stringify(board.paths.filter(p => p.author === "human"));
       return respondJson(res, 201, { boardId: id, version: board.version, added, humanPathsUnchanged });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
@@ -355,18 +432,19 @@ const server = createServer(async (req, res) => {
       const elements = input.origin === "ui" && board.grid?.snap ? input.elements.map(element => snapElement(board, element)) : input.elements;
       if (elements.some(element => !validElement(board, element))) throw new Error("Invalid rich element");
       const author = input.origin === "ui" ? "human" : "agent";
-      const layerId = resolveLayer(board, author, input.layerId);
-      const created = elements.map(element => {
+      const layerId = resolveLayer(board, author, input.layerId, input.agent);
+      const agentId = author === "agent" ? normalizeAgent(input.agent).id : undefined;
+      const created = elements.map(({ agentId: _claimed, ...element }) => {
         board.nextElementNumber += 1;
         const id = `e-${board.nextElementNumber}`;
-        const normalized = { ...element, id, author, color: element.color ?? (author === "human" ? "#2459a6" : "#cf3b46"), strokeWidth: element.strokeWidth ?? 2, layerId, z: maxZ(board) + 1 };
+        const normalized = { ...element, id, author, ...(agentId && { agentId }), color: element.color ?? (author === "human" ? HUMAN_COLOR : agentColor(board, agentId)), strokeWidth: element.strokeWidth ?? 2, layerId, z: maxZ(board) + 1 };
         board.elements.push(normalized);
         return normalized;
       });
       board.version += 1; board.capture = null; snapshot(board);
-      const event = record("elements-added", { boardId: id, version: board.version, elementIds: created.map(element => element.id), toolCallId: input.toolCallId });
+      const event = record("elements-added", { boardId: id, version: board.version, elementIds: created.map(element => element.id), ...(agentId && { agentId }), toolCallId: input.toolCallId });
       emitBoardChange(board, event);
-      return respondJson(res, 201, { boardId: id, version: board.version, added: created.map(element => ({ id: element.id, type: element.type, author: element.author })), humanElementsUnchanged: input.origin === "mcp" });
+      return respondJson(res, 201, { boardId: id, version: board.version, added: created.map(element => ({ id: element.id, type: element.type, author: element.author, ...(agentId && { agentId }) })), humanElementsUnchanged: input.origin === "mcp" });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
   if (req.method === "POST" && action === "images") {
@@ -401,7 +479,9 @@ const server = createServer(async (req, res) => {
       // Layer operations from the UI. Showing, hiding, locking and unlocking are view settings: saved and shared,
       // but they do not create a version. Adding, renaming, reordering and deleting do, so they can be undone.
       const input = await readJson(req);
-      if (input.origin !== "ui" || typeof input.toolCallId !== "string") throw new Error("Layers are managed from the UI");
+      // An agent may only show or hide a layer (any layer, its own or not); everything else is the UI's.
+      const agentVisibility = input.origin === "mcp" && input.op === "set" && typeof input.visible === "boolean" && input.locked === undefined;
+      if (!(input.origin === "ui" || agentVisibility) || typeof input.toolCallId !== "string") throw new Error("Layers are managed from the UI; an agent can only show or hide one");
       const layer = input.layerId === undefined ? null : layerById(board, input.layerId);
       if (input.layerId !== undefined && !layer) throw new Error(`Layer ${input.layerId} not found`);
       const cleanName = name => { if (typeof name !== "string" || !name.trim() || name.trim().length > 60) throw new Error("A layer name needs 1–60 characters"); return name.trim(); };
@@ -436,7 +516,7 @@ const server = createServer(async (req, res) => {
         versioned = false;
       } else throw new Error("Expected op add, rename, reorder, delete or set");
       if (versioned) { board.version += 1; board.capture = null; snapshot(board); } else persistCurrent(board);
-      const event = record("layers-changed", { boardId: id, version: board.version, op: input.op, layerId: input.layerId ?? result.layerId ?? null, toolCallId: input.toolCallId });
+      const event = record("layers-changed", { boardId: id, version: board.version, op: input.op, layerId: input.layerId ?? result.layerId ?? null, ...(input.op === "set" && { visible: input.visible, locked: input.locked }), ...(input.origin === "mcp" && { agentId: normalizeAgent(input.agent).id }), toolCallId: input.toolCallId });
       emitBoardChange(board, event);
       return respondJson(res, 200, { boardId: id, version: board.version, layers: board.layers, ...result });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
@@ -453,7 +533,11 @@ const server = createServer(async (req, res) => {
       if (input.origin === "ui") assertUnlocked(board, objects);
       const target = input.layerId === undefined ? null : layerById(board, input.layerId);
       if (input.layerId !== undefined && !target) throw new Error(`Layer ${input.layerId} not found`);
-      if (target?.locked) throw new Error(`Layer ${target.name} is locked`);
+      // An agent's layer holds only that agent's content: nothing moves into it from the UI, and the person's
+      // content never goes into one. Ownership comes before the lock, which binds only the person.
+      if (target?.agent && (input.origin === "ui" || objects.some(object => object.author === "human"))) throw new Error(`Layer ${target.name} belongs to an agent; only that agent's content goes in it`);
+      assertAgentScope(board, input, objects, target);
+      if (target?.locked && input.origin === "ui") throw new Error(`Layer ${target.name} is locked`);
       for (const object of objects) if (target) object.layerId = target.id;
       const position = input.position ?? "front";
       for (const object of objects) {
@@ -477,6 +561,7 @@ const server = createServer(async (req, res) => {
         if (!["image", "rectangle", "ellipse"].includes(element.type)) throw new Error(`Element ${element.id} has no box geometry`);
         if (element.author === "human" && input.allowHuman !== true) throw new Error("Updating human elements requires allowHuman=true");
         if (input.origin === "ui") assertUnlocked(board, [element]);
+        assertAgentScope(board, input, [element]);
         const changed = { ...element };
         for (const key of ["x", "y", "width", "height"]) if (update[key] !== undefined) changed[key] = update[key];
         if ("crop" in update) { if (element.type !== "image") throw new Error("Only images can be cropped"); if (update.crop === null) delete changed.crop; else changed.crop = update.crop; }
@@ -500,6 +585,7 @@ const server = createServer(async (req, res) => {
       if (selected.length !== requested.size) throw new Error("One or more element IDs were not found");
       if (selected.some(element => element.author === "human") && input.allowHuman !== true) throw new Error("Moving human elements requires allowHuman=true");
       if (input.origin === "ui") assertUnlocked(board, selected);
+      assertAgentScope(board, input, selected);
       for (const element of selected) {
         const moved = { ...element, x: element.x + input.dx, y: element.y + input.dy, points: element.points?.map(([x, y]) => [x + input.dx, y + input.dy]) };
         if (!validElement(board, moved) || moved.x < 0 || moved.y < 0 || (moved.width && moved.x + moved.width > board.width) || (moved.height && moved.y + moved.height > board.height) || moved.points?.some(([x, y]) => x < 0 || x > board.width || y < 0 || y > board.height)) throw new Error(`Move would leave board bounds for ${element.id}`);
@@ -519,6 +605,7 @@ const server = createServer(async (req, res) => {
       if (selected.length !== requested.size) throw new Error("One or more element IDs were not found");
       if (selected.some(element => element.author === "human") && input.allowHuman !== true) throw new Error("Removing human elements requires allowHuman=true");
       if (input.origin === "ui") assertUnlocked(board, selected);
+      assertAgentScope(board, input, selected);
       board.elements = board.elements.filter(element => !requested.has(element.id));
       board.version += 1; board.capture = null; snapshot(board);
       const event = record("elements-removed", { boardId: id, version: board.version, removed: [...requested], toolCallId: input.toolCallId });
@@ -537,6 +624,7 @@ const server = createServer(async (req, res) => {
       if (selected.length !== requested.size) throw new Error("One or more path IDs were not found");
       if (input.origin === "ui") assertUnlocked(board, selected);
       if (selected.some(path => path.author === "human") && input.allowHuman !== true) throw new Error("Moving human paths requires allowHuman=true");
+      assertAgentScope(board, input, selected);
       const moved = selected.map(path => {
         const points = path.points.map(([x, y]) => [x + input.dx, y + input.dy]);
         if (!validPath(board, points)) throw new Error(`Move would leave board bounds for ${path.id}`);
@@ -558,9 +646,9 @@ const server = createServer(async (req, res) => {
       const created = input.groups.map(group => {
         board.nextGroupNumber += 1;
         const groupId = `g-${board.nextGroupNumber}`;
-        const record = { id: groupId, name: group.name.trim(), author: "agent", pathIds: [] };
+        const record = { id: groupId, name: group.name.trim(), author: "agent", agentId: normalizeAgent(input.agent).id, pathIds: [] };
         board.groups.push(record);
-        for (const path of group.paths) addPath(board, "agent", path.points, input.toolCallId, { groupId, groupName: record.name }, added => record.pathIds.push(added.id));
+        for (const path of group.paths) addPath(board, "agent", path.points, input.toolCallId, { groupId, groupName: record.name, agent: input.agent }, added => record.pathIds.push(added.id));
         return { id: groupId, name: record.name, pathIds: [...record.pathIds] };
       });
       const humanPathsUnchanged = beforeHuman === JSON.stringify(board.paths.filter(path => path.author === "human"));
@@ -568,7 +656,7 @@ const server = createServer(async (req, res) => {
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
   if (req.method === "GET" && action === "structure") {
-    return respondJson(res, 200, { format: "vcb-board-structure", schemaVersion: 1, id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, layers: board.layers, groups: board.groups, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
+    return respondJson(res, 200, { format: "vcb-board-structure", schemaVersion: 1, id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, layers: board.layers, agents: board.agents ?? [], lastHistoryAction: board.historyLog?.at(-1) ?? null, groups: board.groups, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
   }
   if (req.method === "POST" && action === "remove-agent-groups") {
     try {
@@ -578,6 +666,7 @@ const server = createServer(async (req, res) => {
       const groups = board.groups.filter(group => group.author === "agent" && requested.has(group.id));
       if (groups.length === 0) throw new Error("No matching agent groups found");
       const pathIds = new Set(groups.flatMap(group => group.pathIds));
+      assertAgentScope(board, input, board.paths.filter(path => pathIds.has(path.id)));
       board.paths = board.paths.filter(path => !pathIds.has(path.id));
       board.groups = board.groups.filter(group => !requested.has(group.id));
       board.version += 1; board.capture = null; snapshot(board);
@@ -594,6 +683,7 @@ const server = createServer(async (req, res) => {
       const removed = board.paths.filter(path => path.author === "agent" && requested.has(path.id)).map(path => path.id);
       if (removed.length === 0) throw new Error("No matching agent paths found");
       if (input.origin === "ui") assertUnlocked(board, board.paths.filter(path => removed.includes(path.id)));
+      assertAgentScope(board, input, board.paths.filter(path => removed.includes(path.id)));
       board.paths = board.paths.filter(path => !removed.includes(path.id));
       board.version += 1; board.capture = null; snapshot(board);
       const event = record("paths-removed", { boardId: id, version: board.version, removed, toolCallId: input.toolCallId });
@@ -610,6 +700,7 @@ const server = createServer(async (req, res) => {
       const removed = board.paths.filter(path => path.author === "human" && requested.has(path.id)).map(path => path.id);
       if (removed.length === 0) throw new Error("No matching human paths found");
       if (input.origin === "ui") assertUnlocked(board, board.paths.filter(path => removed.includes(path.id)));
+      assertAgentScope(board, { ...input, allowHuman: input.force === true }, board.paths.filter(path => removed.includes(path.id)));
       board.paths = board.paths.filter(path => !removed.includes(path.id));
       board.version += 1; board.capture = null; snapshot(board);
       const event = record("human-paths-removed", { boardId: id, version: board.version, removed, force: input.force === true, toolCallId: input.toolCallId });
