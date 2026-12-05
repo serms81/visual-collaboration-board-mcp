@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.1 — 2026-12-05
+
+- **A board that does not fit opens fitted.** On opening, a board larger than the available space is fitted, as with "Encajar"; one that fits stays at 100 % (never enlarged). Reconnecting keeps the zoom the person chose.
+
 ## 0.16.0 — 2026-12-04
 
 Removes the `undo_board` and `redo_board` tools, an incompatible change for anyone using them; released as a minor version while VCB is 0.x.

@@ -19,6 +19,9 @@ const page = await browser.newPage({ viewport: { width: 1100, height: 850 } });
 test("human rich drawing has preview, active mode, movement and UI undo/redo", async () => {
   await page.goto(`${base}/boards/${board.boardId}`);
   await page.getByText("conectado").waitFor();
+  await page.getByText("Board cargado").waitFor();
+  // 900×600 does not fit this window, so it opens fitted; the coordinates below are at 100 %.
+  await page.locator("#zoom-reset").click();
   const canvas = page.locator("canvas");
   const box = await canvas.boundingBox();
   assert.ok(box);
@@ -105,6 +108,27 @@ test("human rich drawing has preview, active mode, movement and UI undo/redo", a
   state = await json(`/api/boards/${board.boardId}/state`);
   const agentElement = state.elements.at(-1);
   assert.equal(agentElement.author, "agent"); assert.equal(agentElement.x, 73); assert.equal(agentElement.y, 83);
+});
+
+test("a board that does not fit opens fitted; one that fits opens at 100 %, and reconnecting keeps the chosen zoom", async () => {
+  const create = async (width, height) => (await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId: "fit-on-open", width, height }) })).json()).boardId;
+  const zoomOf = async () => Number((await page.locator("#zoom-label").textContent()).replace("%", ""));
+  const big = await create(2400, 1600);
+  await page.goto(`${base}/boards/${big}`);
+  await page.getByText("Board cargado").waitFor();
+  const fitted = await zoomOf();
+  assert.ok(fitted < 100, `a 2400×1600 board opens fitted (${fitted} %)`);
+  const frame = await page.locator(".board-frame").boundingBox(), canvasBox = await page.locator("canvas").boundingBox();
+  assert.ok(canvasBox.width <= frame.width && canvasBox.height <= frame.height, "and the whole board is visible");
+  await page.locator("#zoom-reset").click();
+  assert.equal(await zoomOf(), 100);
+  await page.evaluate(() => { events.close(); connectEvents(); });
+  await page.waitForTimeout(800);
+  assert.equal(await zoomOf(), 100, "a reconnection does not fit it again");
+  const small = await create(320, 240);
+  await page.goto(`${base}/boards/${small}`);
+  await page.getByText("Board cargado").waitFor();
+  assert.equal(await zoomOf(), 100, "a board that fits is not enlarged");
 });
 
 after(async () => { await browser.close(); await closeBoardServer(); rmSync(dataDir, { recursive: true, force: true }); });

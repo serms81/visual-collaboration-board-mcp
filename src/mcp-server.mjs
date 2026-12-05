@@ -24,7 +24,7 @@ function failure(kind, toolCallId, error, extra = {}) {
   record(kind, { toolCallId, ...extra, outcome: "error", error: String(error) });
   return { isError: true, content: [{ type: "text", text: String(error) }] };
 }
-const server = new McpServer({ name: "visual-collaboration-board", version: "0.16.0" }, { capabilities: { resources: { subscribe: true } } });
+const server = new McpServer({ name: "visual-collaboration-board", version: "0.16.1" }, { capabilities: { resources: { subscribe: true } } });
 
 // Who is writing: the MCP client (from the initialize handshake) plus the session that launched this
 // process. Claude Code passes CLAUDE_CODE_SESSION_ID to its MCP servers, but not the session name, so the
