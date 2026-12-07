@@ -35,6 +35,7 @@ export function normalizeLayers(state) {
     if (layer.name === "Agente") layer.name = UNIDENTIFIED_AGENT.label;
   }
   if (!Array.isArray(state.agents)) state.agents = [];
+  migrateRetiredColors(state);
   if (!Number.isInteger(state.nextLayerNumber)) state.nextLayerNumber = state.layers.length;
   return state;
 }
@@ -63,9 +64,28 @@ export const agentIdOf = object => object?.agentId ?? UNIDENTIFIED_AGENT.id;
 // colour of the palette that no other agent of the board has, in the order they join (so the first one is
 // red, as agents were before). Blue is kept for the person. It is the default for new content; a colour the
 // agent asks for is kept, and content already drawn keeps the colour it was drawn with.
+// Every actor colour is also used as text (layer names, «Agentes», the index), always on white, so each one
+// reaches 4.5:1 against white (WCAG 2.2 AA for text; the test checks it). Hues stay apart so agents can be told
+// apart: red 356°, violet 262°, orange 26°, green 142°, magenta 295°, brown 30°, pink 335°, olive 69°.
 export const HUMAN_COLOR = "#2459a6";
-export const AGENT_PALETTE = Object.freeze(["#cf3b46", "#7c3aed", "#e07a10", "#1f9d55", "#c026a3", "#8a5a2b", "#d9488f", "#5b6b00"]);
+export const AGENT_PALETTE = Object.freeze(["#cf3b46", "#7c3aed", "#b45309", "#15803d", "#a21caf", "#8a5a2b", "#be185d", "#5b6b00"]);
 const UNIDENTIFIED_COLOR = AGENT_PALETTE[0];
+// Palette values before 2026-12-07 that fell short of 4.5:1 as text (orange, green, pink) or sat too close to
+// the new pink (magenta), and what replaces each. Boards that stored them are moved over when read.
+export const RETIRED_AGENT_COLORS = Object.freeze({ "#e07a10": "#b45309", "#1f9d55": "#15803d", "#d9488f": "#be185d", "#c026a3": "#a21caf" });
+// Moves an agent's stored colour, and its paths drawn in it, to the colour that replaced it. Elements keep theirs:
+// an element's colour may have been chosen.
+export function migrateRetiredColors(board) {
+  const moved = new Map();
+  for (const agent of board.agents ?? []) {
+    const next = RETIRED_AGENT_COLORS[agent.color];
+    if (next) { moved.set(agent.id, [agent.color, next]); agent.color = next; }
+  }
+  for (const path of board.paths ?? []) {
+    const change = moved.get(path.agentId);
+    if (path.author === "agent" && change && path.color === change[0]) path.color = change[1];
+  }
+}
 function assignColor(board, who) {
   if (who.id === UNIDENTIFIED_AGENT.id) return UNIDENTIFIED_COLOR;
   const taken = new Set(board.agents.filter(item => item.id !== who.id && item.color).map(item => item.color));

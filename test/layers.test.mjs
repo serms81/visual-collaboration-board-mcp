@@ -33,6 +33,17 @@ const precolor = {
   elements: [{ id: "e-1", type: "text", x: 5, y: 40, text: "rojo a propósito", author: "agent", agentId: "codex:bbbb2222", color: "#cf3b46", layerId: "l-agente-codex-bbbb2222", z: 1 }],
 };
 writeFileSync(join(dataDir, "boards", "board-precolor.json"), JSON.stringify(precolor));
+// A board from before 2026-12-07 whose agent got the old orange, which fell short of 4.5:1 as text.
+const retired = {
+  id: "board-retired", width: 640, height: 400, version: 1, grid: { size: 24, snap: false }, groups: [], overlays: [],
+  nextPathNumber: { human: 0, agent: 1 }, nextElementNumber: 1, nextLayerNumber: 2,
+  agents: [{ id: "claude-code:aaaa1111", label: "Claude Code · aaaa1111", color: "#cf3b46" }, { id: "codex:bbbb2222", label: "Codex · bbbb2222", color: "#e07a10" }],
+  layers: [{ id: "l-dibujo", name: "Dibujo", visible: true, locked: false }, { id: "l-agente-codex-bbbb2222", name: "Codex · bbbb2222", visible: true, locked: true, agent: true, agentId: "codex:bbbb2222" }],
+  paths: [{ id: "a-1", author: "agent", agentId: "codex:bbbb2222", color: "#e07a10", width: 5, points: [[2, 2], [12, 12]], layerId: "l-agente-codex-bbbb2222", z: 0 }],
+  elements: [{ id: "e-1", type: "text", x: 5, y: 40, text: "naranja a propósito", author: "agent", agentId: "codex:bbbb2222", color: "#e07a10", layerId: "l-agente-codex-bbbb2222", z: 1 }],
+};
+writeFileSync(join(dataDir, "boards", "board-retired.json"), JSON.stringify(retired));
+writeFileSync(join(dataDir, "states", "board-retired-v1.json"), JSON.stringify(retired));
 writeFileSync(join(dataDir, "states", "board-precolor-v2.json"), JSON.stringify(precolor));
 
 process.env.VCB_PORT = "4238";
@@ -210,6 +221,18 @@ test("an agent's paths drawn before it had a colour take its colour; its element
   assert.deepEqual(s.agents.map(agent => agent.color), ["#cf3b46", "#7c3aed"], "colours go in join order");
   assert.deepEqual(s.paths.map(path => [path.id, path.color]), [["a-1", "#7c3aed"], ["a-2", "#7c3aed"]], "the old path takes beta's colour too");
   assert.equal(s.elements[0].color, "#cf3b46", "an element keeps the colour it was given");
+});
+
+test("every actor colour reads as text on white (4.5:1), and retired palette colours are moved over when read", async () => {
+  const { AGENT_PALETTE, HUMAN_COLOR, RETIRED_AGENT_COLORS } = await import("../src/layers.mjs");
+  const luminance = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const contrast = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+  for (const color of [HUMAN_COLOR, ...AGENT_PALETTE]) assert.ok(contrast(color, "#ffffff") >= 4.5, `${color} reaches 4.5:1 on white (${contrast(color, "#ffffff").toFixed(2)})`);
+  for (const old of Object.keys(RETIRED_AGENT_COLORS)) assert.ok(!AGENT_PALETTE.includes(old), `${old} is no longer handed out`);
+  const s = await state("board-retired");
+  assert.deepEqual(s.agents.map(agent => agent.color), ["#cf3b46", "#b45309"], "the stored orange becomes the new one");
+  assert.equal(s.paths[0].color, "#b45309", "and so do the agent's paths in it");
+  assert.equal(s.elements[0].color, "#e07a10", "an element keeps the colour it was given");
 });
 
 test("the person cannot write in or move anything into an agent's layer", async () => {

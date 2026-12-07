@@ -16,6 +16,29 @@ const json = async (path, options = {}) => { const response = await fetch(`${bas
 const ok = async (path, options = {}) => { const { response, value } = await json(path, options); assert.equal(response.ok, true, `${path}: ${JSON.stringify(value)}`); return value; };
 const post = (path, body) => ok(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
+test("a big board's canvas capture publishes (a photo board weighs more than 2 MB); one over the largest board's size does not", async () => {
+  const { crc32 } = await import("node:zlib");
+  // A valid PNG of the board's size, padded with an ancillary chunk (ignored by decoders) to the size wanted.
+  const padded = (png, extra) => {
+    const data = Buffer.alloc(extra), type = Buffer.from("vcBp"), length = Buffer.alloc(4), crc = Buffer.alloc(4);
+    length.writeUInt32BE(extra); crc.writeUInt32BE(crc32(Buffer.concat([type, data])));
+    const iend = png.length - 12;
+    return Buffer.concat([png.subarray(0, iend), length, type, data, crc, png.subarray(iend)]);
+  };
+  const { boardId } = await post("/api/boards", { origin: "mcp", toolCallId: "contract-big", width: 1600, height: 901 });
+  const send = body => fetch(`${base}/api/boards/${boardId}/canvas-capture`, { method: "POST", headers: { "content-type": "image/png", "x-board-version": "0" }, body });
+  const base1600 = renderPng({ width: 1600, height: 901, paths: [], elements: [], overlays: [] });
+  const photoSized = padded(base1600, 2_850_119 - base1600.length + 12);
+  assert.ok(photoSized.length > 2_000_000);
+  const published = await send(photoSized);
+  assert.equal(published.status, 201, "the measured 2.85 MB capture of the annotated photo now publishes");
+  const served = Buffer.from(await (await fetch(`${base}/api/boards/${boardId}/capture`)).arrayBuffer());
+  assert.equal(served.length, photoSized.length);
+  const tooBig = padded(base1600, 2400 * 1600 * 4 + 1600 + 1_000_001);
+  const refused = await send(tooBig).then(response => response.status, () => "connection closed");
+  assert.notEqual(refused, 201, "a body over the largest board's capture size is refused");
+});
+
 test("capture, history, overlays, listings and model representations", async () => {
   const created = await post("/api/boards", { origin: "mcp", toolCallId: "contract-create", width: 640, height: 400 });
   const id = created.boardId;

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.2 — 2026-12-07
+
+- **Fix: a large board with a photo could not publish its capture.** The server cut the capture upload at 2 MB; a 1600×901 board with a photo weighs about 2.85 MB. The limit now follows the largest board allowed.
+- **A neutral interface, canvas first.** Colours, radii, spacing, type and shadows come from one file, `tokens.css`, loaded by both the board and the `/boards` index. The interface moves to warm greys and a graphite accent: no interface state uses an author's colour, so on the canvas colour only says who. A white top bar (back, board, connection, agents and "Detalles") replaces the title, intro line and status pills: in a 1440×900 window the canvas starts at 52 px instead of 153. Thin line icons replace emoji and glyphs.
+- **AA contrast.** The orange, green and pink agent colours did not reach 4.5:1 as text and move to darker tones (boards that stored them are updated when read). Button outlines reach 3:1, and the faint grey is no longer used for text.
+- **Accessibility.** The board id is the page's main heading; each layer button says which layer it acts on; every control is at least 24×24 px; the delete dialog opens on "Cancelar", closes with Escape, keeps Tab inside and returns focus; F2 renames the focused layer; cut names show the full name in a tooltip. The canvas still cannot be used with the keyboard (select, move, delete).
+- **Agents show by their session.** Layers and the "Agentes" list show "2ebd179e" or a session name instead of a cut "Claude Code · …"; the client is in the tooltip and still read by screen readers. A layer's up and down arrows appear when the pointer is over its row or the keyboard is inside it; on touch screens they stay visible.
+
 ## 0.16.1 — 2026-12-05
 
 - **A board that does not fit opens fitted.** On opening, a board larger than the available space is fitted, as with "Encajar"; one that fits stays at 100 % (never enlarged). Reconnecting keeps the zoom the person chose.

@@ -73,6 +73,43 @@ test("served UI exposes collaboration controls and canvas capture route", async 
   for (const gone of ["show-human", "show-agent", ">Autor<", ">Ajuste<"]) assert.equal(html.includes(gone), false, `${gone} should be gone`);
 });
 
+test("the board page and the index take every colour, radius, size and shadow from /tokens.css", async () => {
+  const created = await post("/api/boards", { origin: "mcp", toolCallId: "test-tokens", width: 640, height: 400 });
+  const page = await request(`/boards/${created.boardId}`, { expectText: true });
+  const index = await request("/boards", { expectText: true });
+  const tokens = await fetch(`${base}/tokens.css`);
+  assert.equal(tokens.status, 200);
+  assert.match(tokens.headers.get("content-type"), /^text\/css/);
+  assert.match(await tokens.text(), /:root\s*\{[\s\S]*--accent:[\s\S]*--r-sm:[\s\S]*--fs-sm:/, "the tokens file declares the tokens");
+  const css = html => [...html.matchAll(/<style>([\s\S]*?)<\/style>/g)].map(match => match[1]).join("");
+  // Contrast of the tokens against white, by the WCAG 2.2 AA minimums: 4.5:1 for text, 3:1 for a control's outline.
+  const palette = Object.fromEntries([...(await (await fetch(`${base}/tokens.css`)).text()).matchAll(/--([a-z-]+):\s*(#[0-9a-fA-F]{6})\b/g)].map(match => [match[1], match[2]]));
+  const luminance = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const contrast = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+  for (const [token, minimum] of [["text", 4.5], ["muted", 4.5], ["danger", 4.5], ["control-line", 3]]) {
+    assert.ok(palette[token], `--${token} is a six-digit colour in tokens.css`);
+    assert.ok(contrast(palette[token], "#ffffff") >= minimum, `--${token} reaches ${minimum}:1 on white (${contrast(palette[token], "#ffffff").toFixed(2)})`);
+  }
+  // The neutral scale shares one hue and stays nearly grey: only the lightness changes.
+  const hsl = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255); const max = Math.max(r, g, b), min = Math.min(r, g, b), l = (max + min) / 2, d = max - min; if (!d) return { h: null, s: 0 }; const s = d / (1 - Math.abs(2 * l - 1)); const h = max === r ? 60 * (((g - b) / d) % 6) : max === g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4); return { h: (h + 360) % 360, s }; };
+  for (const token of ["bg", "accent-soft", "divider", "border", "subtle", "control-line", "muted", "text", "accent"]) {
+    const { h, s } = hsl(palette[token]);
+    assert.ok(s < 0.1, `--${token} stays nearly grey (saturation ${(s * 100).toFixed(1)} %)`);
+    assert.ok(h === null || Math.abs(h - 60) <= 6, `--${token} shares the warm 60° hue of the neutral scale (${h?.toFixed(0)}°)`);
+  }
+  for (const [name, html] of [["page", page], ["index", index]]) {
+    assert.doesNotMatch(css(html), /(?<![-\w])color:var\(--subtle\)/, `${name}: --subtle (2.5:1) is never a text colour`);
+    assert.match(html, /<link rel="stylesheet" href="\/tokens\.css">/, `${name} loads the shared tokens`);
+    const rules = css(html);
+    assert.doesNotMatch(rules, /--[a-z-]+\s*:/, `${name}: declares no tokens of its own`);
+    assert.deepEqual(rules.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], [], `${name}: no colour outside the tokens`);
+    for (const property of ["border-radius", "font-size", "box-shadow", "gap"]) {
+      const literals = [...rules.matchAll(new RegExp(`${property}:([^;}]+)`, "g"))].map(match => match[1]).filter(value => !value.includes("var("));
+      assert.deepEqual(literals, [], `${name}: no literal ${property} outside the tokens`);
+    }
+  }
+});
+
 test("/boards is a navigable index with escaped titles, and / redirects to it", async () => {
   const titled = await post("/api/boards", { origin: "mcp", toolCallId: "index-titled", width: 800, height: 500 });
   await post(`/api/boards/${titled.boardId}/elements`, { origin: "mcp", toolCallId: "index-title", elements: [{ type: "text", x: 10, y: 20, text: "1" }, { type: "text", x: 10, y: 400, text: "nota al pie" }, { type: "text", x: 10, y: 60, fontSize: 28, text: "Plano <script>alert(1)</script> & más" }] });
@@ -83,7 +120,7 @@ test("/boards is a navigable index with escaped titles, and / redirects to it", 
     assert.match(html, new RegExp(`href="/boards/${id}"`), `${id} links to its board`);
     assert.match(html, new RegExp(`src="/api/boards/${id}/svg"`), `${id} has a thumbnail`);
   }
-  assert.match(html, /<strong class="">Plano &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; más<\/strong>/, "the title is the largest text, escaped, not a short label or a later note");
+  assert.match(html, /<strong class="" title="Plano &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; más">Plano &lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; más<\/strong>/, "the title is the largest text, escaped (also in its tooltip), not a short label or a later note");
   assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/, "no raw markup from board content");
   assert.match(html, /Sin título/);
   assert.match(html, /800×500 · v1/);

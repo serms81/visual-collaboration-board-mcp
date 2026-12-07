@@ -13,7 +13,13 @@ const evidenceDir = process.env.VCB_DATA_DIR ?? join(here, "..", "data");
 const port = Number(process.env.VCB_PORT ?? 4183);
 const origin = `http://127.0.0.1:${port}`;
 const page = readFileSync(join(here, "page.html"));
+const tokensCss = readFileSync(join(here, "tokens.css"));
 const sessionId = randomUUID();
+// The largest board, and the largest canvas capture it can send: an uncompressed RGBA PNG of that board (one
+// filter byte per row) plus room for headers. With the default 2 MB body limit, a 1600×901 board with a photo
+// (2.85 MB, measured 2026-12-07) could never publish its capture, and the page only saw "Failed to fetch".
+const MAX_BOARD_WIDTH = 2400, MAX_BOARD_HEIGHT = 1600;
+const MAX_CAPTURE_BYTES = MAX_BOARD_WIDTH * MAX_BOARD_HEIGHT * 4 + MAX_BOARD_HEIGHT + 1_000_000;
 const boards = new Map();
 const changeListeners = new Set();
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
@@ -297,7 +303,7 @@ const server = createServer(async (req, res) => {
       if (input.origin !== "mcp" || typeof input.toolCallId !== "string") throw new Error("Expected MCP tool origin");
       const width = input.width === undefined ? 640 : input.width;
       const height = input.height === undefined ? 400 : input.height;
-      if (!Number.isInteger(width) || !Number.isInteger(height) || width < 320 || height < 240 || width > 2400 || height > 1600) throw new Error("Board dimensions must be integers within 320..2400 × 240..1600");
+      if (!Number.isInteger(width) || !Number.isInteger(height) || width < 320 || height < 240 || width > MAX_BOARD_WIDTH || height > MAX_BOARD_HEIGHT) throw new Error(`Board dimensions must be integers within 320..${MAX_BOARD_WIDTH} × 240..${MAX_BOARD_HEIGHT}`);
       const id = `board-${randomUUID().slice(0, 8)}`;
       const board = { id, width, height, version: 0, grid: { size: 24, snap: false }, paths: [], elements: [], groups: [], nextPathNumber: { human: 0, agent: 0 }, nextElementNumber: 0, nextGroupNumber: 0, overlays: [], layers: [{ id: "l-dibujo", name: "Dibujo", visible: true, locked: false }], nextLayerNumber: 1, capture: null, subscribers: new Set() };
       // The agent that creates the board gets the first agent layer, before anyone writes.
@@ -314,6 +320,11 @@ const server = createServer(async (req, res) => {
     const modifiedAt = boardId => { try { return statSync(join(evidenceDir, "boards", `${boardId}.json`)).mtimeMs; } catch { return null; } };
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     return res.end(renderBoardIndex([...boards.values()].map(board => boardSummary(board, modifiedAt(board.id)))));
+  }
+  if (req.method === "GET" && pathname === "/tokens.css") {
+    // Shared by the board page and the index. no-cache: the browser revalidates, so a new install is seen at once.
+    res.writeHead(200, { "content-type": "text/css; charset=utf-8", "cache-control": "no-cache" });
+    return res.end(tokensCss);
   }
   const pageMatch = pathname.match(/^\/boards\/([^/]+)$/);
   if (req.method === "GET" && pageMatch) {
@@ -754,7 +765,7 @@ const server = createServer(async (req, res) => {
   }
   if (req.method === "POST" && action === "canvas-capture") {
     try {
-      const bytes = await readBody(req);
+      const bytes = await readBody(req, MAX_CAPTURE_BYTES);
       const version = Number(req.headers["x-board-version"]);
       const width = bytes.length >= 24 ? bytes.readUInt32BE(16) : 0;
       const height = bytes.length >= 24 ? bytes.readUInt32BE(20) : 0;

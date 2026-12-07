@@ -131,4 +131,59 @@ test("a board that does not fit opens fitted; one that fits opens at 100 %, and 
   assert.equal(await zoomOf(), 100, "a board that fits is not enlarged");
 });
 
+test("accessibility: a heading, named layer controls, 24 px targets, a safe delete dialog and F2 to rename", async () => {
+  const { boardId } = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId: "a11y", width: 640, height: 400 }) })).json();
+  await fetch(`${base}/api/boards/${boardId}/elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "ui", toolCallId: "a11y-rect", elements: [{ type: "rectangle", x: 200, y: 150, width: 200, height: 100 }] }) });
+  await page.goto(`${base}/boards/${boardId}`);
+  await page.getByText("Board cargado").waitFor();
+  assert.equal(await page.locator("h1").textContent(), boardId, "the board id is the page's h1");
+  for (const label of ["Capa «Dibujo» visible", "Capa «Dibujo» bloqueada", "Borrar capa «Dibujo»"]) assert.equal(await page.getByRole("button", { name: label }).count(), 1, `a layer button is named «${label}»`);
+  const small = await page.evaluate(() => [...document.querySelectorAll("button, a[href], summary, input")].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && !(el.type === "checkbox" && el.closest("label")) && (r.width < 24 || r.height < 24); }).map(el => el.className || el.id || el.tagName));
+  assert.deepEqual(small, [], "every visible target is at least 24×24 px (checkboxes count with their label)");
+  await page.locator("#zoom-reset").click();
+  await page.locator("#select-mode").click();
+  const box = await page.locator("canvas").boundingBox();
+  await page.mouse.click(box.x + 300, box.y + 200);
+  await page.locator("#delete").focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "delete-cancel", "the dialog opens on the safe choice");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "delete-confirm", "Tab stays inside the dialog");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#delete-dialog").evaluate(el => el.classList.contains("visible")), false, "Escape closes it");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "delete", "and focus goes back to what opened it");
+  assert.equal((await (await fetch(`${base}/api/boards/${boardId}/state`)).json()).elements.length, 1, "nothing was deleted");
+  page.once("dialog", dialog => dialog.accept("Notas"));
+  await page.locator(".layer-name").first().focus();
+  await page.keyboard.press("F2");
+  await page.waitForFunction(() => [...document.querySelectorAll(".layer-name")].some(b => b.textContent.startsWith("Notas")));
+});
+
+test("an agent's layer and the Agentes list show only its session; the client is in the tooltip and the accessible name", async () => {
+  const agent = { id: "claude-code:abcd1234", label: "Claude Code · abcd1234" };
+  const { boardId } = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "short", width: 640, height: 400 }) })).json();
+  await fetch(`${base}/api/boards/${boardId}/agent-paths`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "short", paths: [{ points: [[10, 10], [100, 100]] }] }) });
+  await page.goto(`${base}/boards/${boardId}`);
+  await page.getByText("Board cargado").waitFor();
+  // What is seen: the text without the visually hidden parts (.sr-only is read by screen readers, not shown).
+  const seen = el => { const copy = el.cloneNode(true); copy.querySelectorAll(".sr-only").forEach(hidden => hidden.remove()); return copy.textContent.replace(/\s+/g, " ").trim(); };
+  const name = page.locator(".agent-layer .layer-name");
+  assert.equal(await name.evaluate(seen), "abcd1234 · 1", "the row shows the session, not the client");
+  assert.match(await name.getAttribute("title"), /^Claude Code · abcd1234 — /, "the tooltip has the whole name");
+  assert.equal(await page.getByRole("button", { name: /^Claude Code · abcd1234/ }).count(), 1, "a screen reader still hears the client");
+  // The arrows give way to the name: hidden at rest, shown on hover or when the keyboard enters the row.
+  const row = page.locator("li.agent-layer"), arrow = row.locator(".layer-down");
+  await page.mouse.move(5, 5);
+  assert.equal(await arrow.isVisible(), false, "the arrows are hidden at rest");
+  assert.equal(await name.evaluate(el => el.scrollWidth <= el.clientWidth), true, "so the name fits whole");
+  await row.hover();
+  assert.equal(await arrow.isVisible(), true, "they show on hover");
+  await page.mouse.move(5, 5);
+  await row.locator(".layer-eye").focus();
+  assert.equal(await arrow.isVisible(), true, "and when the keyboard enters the row");
+  const listed = page.locator("#agent-count span").first();
+  assert.equal(await listed.evaluate(seen), "abcd1234 (1)");
+  assert.equal(await listed.getAttribute("title"), "Claude Code · abcd1234");
+});
+
 after(async () => { await browser.close(); await closeBoardServer(); rmSync(dataDir, { recursive: true, force: true }); });

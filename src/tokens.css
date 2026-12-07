@@ -1,0 +1,54 @@
+/* Tokens de la UI de VCB: la fuente única de colores, radios, espacios, tipografía y sombras.
+   La cargan el board (page.html) y el índice /boards (board-index.mjs) con <link rel="stylesheet" href="/tokens.css">.
+   Un valor nuevo se añade aquí, nunca suelto en una regla: test/board-ui.test.mjs falla si aparece uno fuera. */
+:root {
+  color-scheme: light;
+  font: 15px/1.4 system-ui, sans-serif;
+
+  /* Neutros cálidos y un acento grafito: la interfaz no usa ningún color de autor (la persona es azul y cada
+     agente tiene el suyo), así que en el lienzo el color solo dice de quién es cada cosa. */
+  --bg: #f3f3f1;
+  --surface: #fff;
+  /* Toda la escala de neutros comparte tono (60°, un leve tinte cálido) y saturación por debajo del 8 %: solo
+     cambia la luminosidad. Un neutro de otro tono (el casi-negro frío #1d1d1f) rompe la escala. */
+  --text: #1d1d1b;
+  --muted: #66665f;
+  /* Solo decorativo (separadores, puntos): a 2,5:1 no sirve para texto que haya que leer; para eso, --muted. */
+  --subtle: #a3a39c;
+  /* --border y --divider delimitan paneles y secciones; el contorno de un control (botón, campo) usa
+     --control-line, que llega a 3:1 sobre blanco como pide WCAG 2.2 AA para componentes. */
+  --border: #d7d7d2;
+  --divider: #e6e6e2;
+  --control-line: #8e8e87;
+  --accent: #1d1d1b;
+  --accent-soft: #ececea;
+  --danger: #b83a49;
+  --warn-bg: #fff4cf;
+  --warn-line: #d19a2a;
+  --warn-text: #674b00;
+  --veil: #ffffffc9;
+  --scrim: #17243a66;
+
+  --shadow-sm: 0 1px 3px #1d1d1b14;
+  --shadow-lg: 0 10px 32px #1d1d1b2e;
+
+  --icon: 16px;
+
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-full: 999px;
+
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+
+  --fs-xs: .78rem;
+  --fs-sm: .86rem;
+  --fs-md: 1rem;
+  --fs-lg: 1.1rem;
+  --fs-xl: 1.45rem;
+
+  --pad-control: 6px 10px;
+}
