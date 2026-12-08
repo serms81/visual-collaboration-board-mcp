@@ -16,10 +16,11 @@
   /* Solo decorativo (separadores, puntos): a 2,5:1 no sirve para texto que haya que leer; para eso, --muted. */
   --subtle: #a3a39c;
   /* --border y --divider delimitan paneles y secciones; el contorno de un control (botón, campo) usa
-     --control-line, que llega a 3:1 sobre blanco como pide WCAG 2.2 AA para componentes. */
+     --control-line, que llega a 3:1 sobre blanco y sobre --bg (el campo de filtro del índice se apoya en el
+     fondo gris) como pide WCAG 2.2 AA para componentes. */
   --border: #d7d7d2;
   --divider: #e6e6e2;
-  --control-line: #8e8e87;
+  --control-line: #8a8a83;
   --accent: #1d1d1b;
   --accent-soft: #ececea;
   --danger: #b83a49;
@@ -28,6 +29,13 @@
   --warn-text: #674b00;
   --veil: #ffffffc9;
   --scrim: #17243a66;
+
+  /* El lienzo los pinta desde JavaScript (canvas), y page.html los lee de aquí con getComputedStyle: fondo, cuadrícula
+     (al tono de la escala, no el gris frío de antes) y el hueco de una imagen que no ha cargado (3:1, gráfico). La
+     selección usa --accent y el arrastre, --muted. Los colores de autor no son tokens: los asigna src/layers.mjs. */
+  --canvas-bg: #fff;
+  --canvas-grid: var(--divider);
+  --canvas-placeholder: var(--control-line);
 
   --shadow-sm: 0 1px 3px #1d1d1b14;
   --shadow-lg: 0 10px 32px #1d1d1b2e;
@@ -50,5 +58,6 @@
   --fs-lg: 1.1rem;
   --fs-xl: 1.45rem;
 
-  --pad-control: 6px 10px;
+  /* Relleno de todo control, de la escala de espacio (antes 6 × 10 px, fuera de ella). */
+  --pad-control: var(--s1) var(--s2);
 }

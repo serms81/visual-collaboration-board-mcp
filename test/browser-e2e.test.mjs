@@ -89,10 +89,14 @@ test("human rich drawing has preview, active mode, movement and UI undo/redo", a
   assert.equal(state.elements.at(-1).type, "line");
   state = await createShape("arrow", 550, 350, 750, 470);
   assert.equal(state.elements.at(-1).type, "arrow");
-  page.once("dialog", dialog => dialog.accept("Texto humano"));
   await page.locator('[data-create="text"]').click();
   assert.equal(await page.locator('[data-create="text"]').evaluate(node => node.classList.contains("active")), true);
   await page.mouse.click(box.x + 700, box.y + 100);
+  // The text is asked in the system's dialog, not with the browser's prompt(): the field has the focus.
+  await page.locator("#ask-dialog.visible").waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "ask-input");
+  await page.keyboard.type("Texto humano");
+  await page.keyboard.press("Enter");
   await page.waitForTimeout(80);
   state = await json(`/api/boards/${board.boardId}/state`);
   assert.equal(state.elements.at(-1).type, "text");
@@ -137,6 +141,8 @@ test("accessibility: a heading, named layer controls, 24 px targets, a safe dele
   await page.goto(`${base}/boards/${boardId}`);
   await page.getByText("Board cargado").waitFor();
   assert.equal(await page.locator("h1").textContent(), boardId, "the board id is the page's h1");
+  // The canvas reads its colours from tokens.css: the grid is the warm divider, not the old cool #e5ebf2.
+  assert.deepEqual(await page.evaluate(() => { const c = canvasColors(); return [c.bg, c.grid, c.placeholder, c.selection]; }), ["#fff", "#e6e6e2", "#8a8a83", "#1d1d1b"]);
   for (const label of ["Capa «Dibujo» visible", "Capa «Dibujo» bloqueada", "Borrar capa «Dibujo»"]) assert.equal(await page.getByRole("button", { name: label }).count(), 1, `a layer button is named «${label}»`);
   const small = await page.evaluate(() => [...document.querySelectorAll("button, a[href], summary, input")].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && !(el.type === "checkbox" && el.closest("label")) && (r.width < 24 || r.height < 24); }).map(el => el.className || el.id || el.tagName));
   assert.deepEqual(small, [], "every visible target is at least 24×24 px (checkboxes count with their label)");
@@ -153,10 +159,31 @@ test("accessibility: a heading, named layer controls, 24 px targets, a safe dele
   assert.equal(await page.locator("#delete-dialog").evaluate(el => el.classList.contains("visible")), false, "Escape closes it");
   assert.equal(await page.evaluate(() => document.activeElement.id), "delete", "and focus goes back to what opened it");
   assert.equal((await (await fetch(`${base}/api/boards/${boardId}/state`)).json()).elements.length, 1, "nothing was deleted");
-  page.once("dialog", dialog => dialog.accept("Notas"));
+  // No browser dialog may open: prompt() and confirm() are replaced by the system's dialog.
+  let nativeDialogs = 0;
+  const countNative = dialog => { nativeDialogs++; void dialog.dismiss(); };
+  page.on("dialog", countNative);
   await page.locator(".layer-name").first().focus();
   await page.keyboard.press("F2");
+  assert.equal(await page.locator("#ask-input").inputValue(), "Dibujo", "the rename field starts with the current name");
+  await page.locator("#ask-input").fill("Notas");
+  await page.keyboard.press("Enter");
   await page.waitForFunction(() => [...document.querySelectorAll(".layer-name")].some(b => b.textContent.startsWith("Notas")));
+  assert.equal(await page.evaluate(() => document.activeElement.classList.contains("layer-name") || document.activeElement === document.body), true, "focus goes back to the list");
+  // Deleting a layer asks first, on the safe choice; Escape keeps the layer.
+  await page.locator("#add-layer").click();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 2);
+  await page.locator(".layer-delete").first().click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "ask-cancel", "the delete-layer dialog opens on Cancelar");
+  assert.equal(await page.locator("#ask-ok").getAttribute("class"), "danger-action");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".layer-list li").count(), 2, "Escape keeps the layer");
+  await page.locator(".layer-delete").first().click();
+  await page.locator("#ask-ok").click();
+  await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 1);
+  page.off("dialog", countNative);
+  assert.equal(nativeDialogs, 0, "no browser dialog opened");
 });
 
 test("an agent's layer and the Agentes list show only its session; the client is in the tooltip and the accessible name", async () => {
@@ -171,6 +198,17 @@ test("an agent's layer and the Agentes list show only its session; the client is
   assert.equal(await name.evaluate(seen), "abcd1234 · 1", "the row shows the session, not the client");
   assert.match(await name.getAttribute("title"), /^Claude Code · abcd1234 — /, "the tooltip has the whole name");
   assert.equal(await page.getByRole("button", { name: /^Claude Code · abcd1234/ }).count(), 1, "a screen reader still hears the client");
+  // An author's colour only reaches 4.5:1 on white, so hovering the name must not put it on a grey background.
+  await name.hover();
+  const hovered = await name.evaluate(el => {
+    const rgb = value => value.match(/[\d.]+/g).map(Number);
+    const lum = ([r, g, b]) => [r, g, b].map(c => c / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+    let node = el, ground = "rgb(255, 255, 255)";
+    while (node) { const bg = getComputedStyle(node).backgroundColor; if (bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") { ground = bg; break; } node = node.parentElement; }
+    const [a, b] = [lum(rgb(getComputedStyle(el).color)), lum(rgb(ground))].sort((x, y) => y - x);
+    return (a + 0.05) / (b + 0.05);
+  });
+  assert.ok(hovered >= 4.5, `the hovered agent name keeps 4.5:1 (${hovered.toFixed(2)})`);
   // The arrows give way to the name: hidden at rest, shown on hover or when the keyboard enters the row.
   const row = page.locator("li.agent-layer"), arrow = row.locator(".layer-down");
   await page.mouse.move(5, 5);

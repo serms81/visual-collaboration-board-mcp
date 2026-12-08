@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.3 — 2026-12-08
+
+- **Filter field contrast.** Control outlines reached 3:1 on white but only 2.97:1 on the grey page background, where the index's filter field sits; they are a touch darker and reach 3.1:1.
+- **Hovered layer name contrast.** Hovering a layer name put it on a grey background where an agent's red dropped to 4.07:1; the name is now underlined and stays on white.
+- **Own dialogs.** Creating, renaming or deleting a layer and writing a text no longer open the browser's prompt() and confirm(): they use VCB's dialog, with focus on the field (or on "Cancelar" before deleting), Escape to cancel and focus returned to where it was.
+- **The canvas uses the design system's colours.** The grid moves from a bluish grey to the interface's warm grey, and the selection, drag ghost and missing-image placeholder take their colours from `tokens.css`.
+- **Spacing from the scale.** Buttons and fields are a little more compact (4 × 8 px padding instead of 6 × 10), and no interface spacing leaves the 4 px scale.
+
 ## 0.16.2 — 2026-12-07
 
 - **Fix: a large board with a photo could not publish its capture.** The server cut the capture upload at 2 MB; a 1600×901 board with a photo weighs about 2.85 MB. The limit now follows the largest board allowed.

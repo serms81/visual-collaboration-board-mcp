@@ -86,9 +86,10 @@ test("the board page and the index take every colour, radius, size and shadow fr
   const palette = Object.fromEntries([...(await (await fetch(`${base}/tokens.css`)).text()).matchAll(/--([a-z-]+):\s*(#[0-9a-fA-F]{6})\b/g)].map(match => [match[1], match[2]]));
   const luminance = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
   const contrast = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+  // Against both backgrounds a token sits on: white surfaces and the grey page background (the index filter field).
   for (const [token, minimum] of [["text", 4.5], ["muted", 4.5], ["danger", 4.5], ["control-line", 3]]) {
     assert.ok(palette[token], `--${token} is a six-digit colour in tokens.css`);
-    assert.ok(contrast(palette[token], "#ffffff") >= minimum, `--${token} reaches ${minimum}:1 on white (${contrast(palette[token], "#ffffff").toFixed(2)})`);
+    for (const [ground, hex] of [["white", "#ffffff"], ["--bg", palette.bg]]) assert.ok(contrast(palette[token], hex) >= minimum, `--${token} reaches ${minimum}:1 on ${ground} (${contrast(palette[token], hex).toFixed(2)})`);
   }
   // The neutral scale shares one hue and stays nearly grey: only the lightness changes.
   const hsl = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255); const max = Math.max(r, g, b), min = Math.min(r, g, b), l = (max + min) / 2, d = max - min; if (!d) return { h: null, s: 0 }; const s = d / (1 - Math.abs(2 * l - 1)); const h = max === r ? 60 * (((g - b) / d) % 6) : max === g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4); return { h: (h + 360) % 360, s }; };
@@ -97,14 +98,25 @@ test("the board page and the index take every colour, radius, size and shadow fr
     assert.ok(s < 0.1, `--${token} stays nearly grey (saturation ${(s * 100).toFixed(1)} %)`);
     assert.ok(h === null || Math.abs(h - 60) <= 6, `--${token} shares the warm 60° hue of the neutral scale (${h?.toFixed(0)}°)`);
   }
+  // The canvas is painted by JavaScript, outside the CSS: its interface colours come from tokens.css too. The only
+  // colours written in the script are the author ones (mirrored from layers.mjs) and the diagnostic test mark.
+  const script = [...page.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]).join("\n");
+  const constants = script.match(/const AUTHOR=\{[^}]*\},DIAGNOSTIC=\{[^}]*\};/)?.[0] ?? "";
+  assert.ok(constants, "the page script declares its AUTHOR and DIAGNOSTIC colours in one place");
+  assert.deepEqual(script.replace(constants, "").match(/#[0-9a-fA-F]{3,8}(?![\w-])/g) ?? [], [], "page script: no colour outside the tokens and the author constants");
+  const { HUMAN_COLOR } = await import("../src/layers.mjs");
+  assert.match(constants, new RegExp(`human:"${HUMAN_COLOR}"`), "the page's human colour is the server's");
+  for (const token of ["canvas-bg", "canvas-grid", "canvas-placeholder"]) assert.match(await (await fetch(`${base}/tokens.css`)).text(), new RegExp(`--${token}:`), `--${token} is a token`);
   for (const [name, html] of [["page", page], ["index", index]]) {
     assert.doesNotMatch(css(html), /(?<![-\w])color:var\(--subtle\)/, `${name}: --subtle (2.5:1) is never a text colour`);
     assert.match(html, /<link rel="stylesheet" href="\/tokens\.css">/, `${name} loads the shared tokens`);
     const rules = css(html);
     assert.doesNotMatch(rules, /--[a-z-]+\s*:/, `${name}: declares no tokens of its own`);
     assert.deepEqual(rules.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], [], `${name}: no colour outside the tokens`);
-    for (const property of ["border-radius", "font-size", "box-shadow", "gap"]) {
-      const literals = [...rules.matchAll(new RegExp(`${property}:([^;}]+)`, "g"))].map(match => match[1]).filter(value => !value.includes("var("));
+    // Also spacing, and values that mix a token with a hand-written number ("var(--s2) 10px"): 0 and auto are fine.
+    const handWritten = value => value.replace(/var\([^()]*(?:\([^()]*\)[^()]*)*\)/g, " ").match(/(?<![\w.-])-?\d*\.?\d+(?:px|rem|em|%)/g)?.filter(n => parseFloat(n) !== 0) ?? [];
+    for (const property of ["border-radius", "font-size", "box-shadow", "gap", "padding", "margin", "inset"]) {
+      const literals = [...rules.matchAll(new RegExp(`(?<![-\\w])${property}:([^;}]+)`, "g"))].map(match => match[1]).filter(value => handWritten(value).length);
       assert.deepEqual(literals, [], `${name}: no literal ${property} outside the tokens`);
     }
   }
