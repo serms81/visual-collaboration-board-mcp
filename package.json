@@ -1,6 +1,6 @@
 {
   "name": "visual-collaboration-board-mcp",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "A local MCP server and browser UI for a shared visual collaboration board.",
   "type": "module",
   "bin": {

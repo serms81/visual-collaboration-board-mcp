@@ -292,6 +292,17 @@ test("keyboard: Alt+arrows resize an image, and the layer list is one Tab stop w
   assert.equal(await where(), "add-layer", "Tab leaves the list in one step");
   await page.keyboard.press("Shift+Tab");
   assert.equal(await where(), "0:layer-delete", "and Shift+Tab comes back to where it was");
+  // Alt+Up/Down reorder the focused layer, and focus goes with it.
+  const order = () => page.evaluate(() => [...document.querySelectorAll("#layer-list li")].map(li => li.dataset.id));
+  const [top] = await order();
+  await page.locator("#layer-list li").first().locator(".layer-name").focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  await page.waitForFunction(id => document.querySelectorAll("#layer-list li")[1]?.dataset.id === id, top);
+  assert.equal(await where(), "1:layer-name", "Alt+↓ moves the layer down one place, and focus goes with it");
+  await page.keyboard.press("Alt+ArrowUp");
+  await page.waitForFunction(id => document.querySelectorAll("#layer-list li")[0]?.dataset.id === id, top);
+  assert.equal(await where(), "0:layer-name", "Alt+↑ brings it back");
+  assert.match(await page.locator(".layers-section .tool-note").textContent(), /arrastra una capa, o usa sus flechas; con el teclado, Alt\+↑\/↓/, "the note tells both ways");
 });
 
 test("an agent's overlay is painted with its layer and hides with it", async () => {

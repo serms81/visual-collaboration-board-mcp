@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.1 — 2026-12-10
+
+- **Reorder layers with the keyboard.** Alt+Up/Down on a layer moves it up or down, and focus goes with it. The layers note tells all the ways: drag a layer, use its arrows (shown on hover or focus), or Alt+↑/↓.
+
 ## 0.17.0 — 2026-12-10
 
 Minor version: overlays gain fields (`agentId`, `layerId`) and who may remove them changes.
