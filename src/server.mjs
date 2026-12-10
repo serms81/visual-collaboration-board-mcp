@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { renderPng } from "./png.mjs";
 import { renderSvg } from "./svg.mjs";
 import { boardSummary, renderBoardIndex } from "./board-index.mjs";
-import { normalizeLayers, agentLayer, agentColor, HUMAN_COLOR, normalizeAgent, defaultHumanLayer, layerById, maxZ } from "./layers.mjs";
+import { normalizeLayers, agentLayer, agentColor, HUMAN_COLOR, normalizeAgent, defaultHumanLayer, layerById, maxZ, CALCO_LAYER_ID, CALCO_DEFAULT_OPACITY, calcoLayer, isCalco, agentIdOf } from "./layers.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const evidenceDir = process.env.VCB_DATA_DIR ?? join(here, "..", "data");
@@ -36,6 +36,38 @@ function imageMime(bytes) {
   return null;
 }
 const assetPath = assetId => join(assetsDir, assetId);
+// A Calco image from PNG bytes and the rectangle a fit chose for them (which may overflow the board when it
+// covers it): the part inside the board, with a crop in natural pixels when the rest falls outside.
+function calcoImage(board, bytes, image, draw, owner) {
+  const assetId = createHash("sha256").update(bytes).digest("hex");
+  if (!existsSync(assetPath(assetId))) writeFileSync(assetPath(assetId), bytes);
+  const scale = draw.width / image.width;
+  const x0 = Math.max(0, draw.x), y0 = Math.max(0, draw.y), x1 = Math.min(board.width, draw.x + draw.width), y1 = Math.min(board.height, draw.y + draw.height);
+  const element = { type: "image", x: x0, y: y0, width: x1 - x0, height: y1 - y0, assetId, mime: "image/png", naturalWidth: image.width, naturalHeight: image.height, ...owner, layerId: CALCO_LAYER_ID };
+  if (x0 !== draw.x || y0 !== draw.y || x1 !== draw.x + draw.width || y1 !== draw.y + draw.height) element.crop = { x: (x0 - draw.x) / scale, y: (y0 - draw.y) / scale, width: (x1 - x0) / scale, height: (y1 - y0) / scale };
+  return element;
+}
+// Overlays saved before the Calco (0.18.0) become Calco images on read, keeping their id, place and the first one's
+// opacity. They had no owner, or the agent that added them; without one they count as the unidentified agent's,
+// and the person manages them from the Calco.
+function migrateOverlays(state) {
+  const overlays = Array.isArray(state.overlays) ? state.overlays : [];
+  state.overlays = [];
+  if (!overlays.length) return state;
+  const calco = calcoLayer(state);
+  const hadImages = state.elements.some(element => element.layerId === calco.id);
+  let z = maxZ(state) + 1;
+  for (const [index, overlay] of overlays.entries()) {
+    if (state.elements.some(element => element.id === overlay.id)) continue;
+    const bytes = overlay.data ? Buffer.from(overlay.data, "base64") : overlay.bytes;
+    if (!bytes?.length) continue;
+    const image = overlay.image ?? pngDimensions(bytes);
+    const draw = overlay.fit?.draw ?? { x: 0, y: 0, width: state.width, height: state.height };
+    state.elements.push({ id: overlay.id, ...calcoImage(state, bytes, image, draw, { author: "agent", agentId: overlay.agentId ?? "unidentified" }), z: z++ });
+    if (index === 0 && !hadImages && Number.isFinite(overlay.opacity)) calco.opacity = Math.max(0, Math.min(100, Math.round(overlay.opacity * 100)));
+  }
+  return state;
+}
 const validAssetId = assetId => typeof assetId === "string" && /^[0-9a-f]{64}$/.test(assetId) && existsSync(assetPath(assetId));
 
 function record(kind, fields = {}) {
@@ -167,7 +199,7 @@ function snapElement(board, element) {
 // The layer for new content: each agent always writes to its own layer; the person to the layer the UI
 // names (which must exist, be unlocked and not be an agent's) or, if none, the topmost unlocked layer that is
 // not an agent's. An agent's layer holds only that agent's content.
-function resolveLayer(board, author, layerId, agent) {
+function resolveLayer(board, author, layerId, agent, { image = false } = {}) {
   if (author === "agent") return agentLayer(board, agent).id;
   if (layerId === undefined || layerId === null || layerId === "") {
     const layer = defaultHumanLayer(board);
@@ -177,6 +209,7 @@ function resolveLayer(board, author, layerId, agent) {
   }
   const layer = layerById(board, layerId);
   if (!layer) throw new Error(`Layer ${layerId} not found`);
+  if (isCalco(layer)) { if (!image) throw new Error("The Calco holds only images: choose another layer to draw"); return layer.id; }
   if (layer.agent) throw new Error(`Layer ${layer.name} belongs to an agent; only that agent writes in it`);
   if (layer.locked) throw new Error(`Layer ${layer.name} is locked`);
   return layer.id;
@@ -189,6 +222,11 @@ function assertAgentScope(board, input, objects, targetLayer = null) {
   const othersLayer = layer => layer?.agent && (layer.agentId ?? "unidentified") !== me;
   for (const object of objects) {
     const layer = layerById(board, object.layerId);
+    // The Calco is shared: an agent edits only the images in it that it put there.
+    if (isCalco(layer)) {
+      if (object.author !== "agent" || agentIdOf(object) !== me) throw new Error(`${object.id} is in the Calco but is not yours (${object.author === "agent" ? `agent ${agentIdOf(object)}` : "the person's"}); an agent edits only its own Calco images`);
+      continue;
+    }
     if (othersLayer(layer)) throw new Error(`${object.id} is in «${layer.name}», another agent's layer; an agent edits only its own layer`);
     if (!layer?.agent && input.allowHuman !== true) throw new Error(`${object.id} is in the person's layer «${layer?.name ?? object.layerId}»; editing it requires allowHuman=true`);
   }
@@ -234,8 +272,9 @@ function recoverMissingGroups(state) {
     if (!group.pathIds.includes(path.id)) group.pathIds.push(path.id);
   }
   state.groups = groups;
-  // Every read of a saved state goes through here, so boards saved before layers existed get them on read.
-  return normalizeLayers(state);
+  // Every read of a saved state goes through here, so boards saved before layers existed get them on read, and
+  // boards saved before the Calco get it, with their overlays turned into its images.
+  return migrateOverlays(normalizeLayers(state));
 }
 
 function loadBoards() {
@@ -305,7 +344,7 @@ const server = createServer(async (req, res) => {
       const height = input.height === undefined ? 400 : input.height;
       if (!Number.isInteger(width) || !Number.isInteger(height) || width < 320 || height < 240 || width > MAX_BOARD_WIDTH || height > MAX_BOARD_HEIGHT) throw new Error(`Board dimensions must be integers within 320..${MAX_BOARD_WIDTH} × 240..${MAX_BOARD_HEIGHT}`);
       const id = `board-${randomUUID().slice(0, 8)}`;
-      const board = { id, width, height, version: 0, grid: { size: 24, snap: false }, paths: [], elements: [], groups: [], nextPathNumber: { human: 0, agent: 0 }, nextElementNumber: 0, nextGroupNumber: 0, overlays: [], layers: [{ id: "l-dibujo", name: "Dibujo", visible: true, locked: false }], nextLayerNumber: 1, capture: null, subscribers: new Set() };
+      const board = { id, width, height, version: 0, grid: { size: 24, snap: false }, paths: [], elements: [], groups: [], nextPathNumber: { human: 0, agent: 0 }, nextElementNumber: 0, nextGroupNumber: 0, overlays: [], layers: [{ id: CALCO_LAYER_ID, name: "Calco", calco: true, visible: true, locked: false, opacity: CALCO_DEFAULT_OPACITY }, { id: "l-dibujo", name: "Dibujo", visible: true, locked: false }], nextLayerNumber: 1, capture: null, subscribers: new Set() };
       // The agent that creates the board gets the first agent layer, before anyone writes.
       const creator = normalizeAgent(input.agent);
       if (creator.id !== "unidentified") { agentLayer(board, creator); board.createdBy = creator.id; }
@@ -471,7 +510,7 @@ const server = createServer(async (req, res) => {
       const [naturalWidth, naturalHeight] = ["naturalWidth", "naturalHeight"].map(key => Number(url.searchParams.get(key)));
       if (![naturalWidth, naturalHeight].every(value => Number.isInteger(value) && value >= 1 && value <= 20000)) throw new Error("Expected the image's natural width and height");
       // The layer is also checked before writing (a locked or unknown layer must not leave a file behind).
-      const layerId = resolveLayer(board, "human", url.searchParams.get("layerId"));
+      const layerId = resolveLayer(board, "human", url.searchParams.get("layerId"), undefined, { image: true });
       const assetId = createHash("sha256").update(bytes).digest("hex");
       if (!existsSync(assetPath(assetId))) writeFileSync(assetPath(assetId), bytes);
       const element = { type: "image", x, y, width, height, assetId, mime, naturalWidth, naturalHeight };
@@ -495,6 +534,9 @@ const server = createServer(async (req, res) => {
       if (!(input.origin === "ui" || agentVisibility) || typeof input.toolCallId !== "string") throw new Error("Layers are managed from the UI; an agent can only show or hide one");
       const layer = input.layerId === undefined ? null : layerById(board, input.layerId);
       if (input.layerId !== undefined && !layer) throw new Error(`Layer ${input.layerId} not found`);
+      // The Calco is fixed: its only setting is its opacity, which is the person's.
+      if (isCalco(layer) && input.op !== "opacity") throw new Error("The Calco cannot be renamed, deleted, hidden or locked: only its opacity changes");
+      if (input.op === "opacity" && input.origin !== "ui") throw new Error("The Calco's opacity is the person's");
       const cleanName = name => { if (typeof name !== "string" || !name.trim() || name.trim().length > 60) throw new Error("A layer name needs 1–60 characters"); return name.trim(); };
       let versioned = true, result = {};
       if (input.op === "add") {
@@ -508,12 +550,23 @@ const server = createServer(async (req, res) => {
         if (!layer) throw new Error("rename needs a layerId");
         layer.name = cleanName(input.name);
       } else if (input.op === "reorder") {
-        const order = input.order;
+        // The Calco's place is fixed, so an order may leave it out.
+        const calcoId = calcoLayer(board)?.id;
+        const order = Array.isArray(input.order) && calcoId && !input.order.includes(calcoId) ? [calcoId, ...input.order] : input.order;
         if (!Array.isArray(order) || order.length !== board.layers.length || new Set(order).size !== order.length || order.some(layerId => !layerById(board, layerId))) throw new Error("reorder needs every layer id exactly once, bottom to top");
-        board.layers = order.map(layerId => layerById(board, layerId));
+        // The Calco stays at the bottom whatever order arrives.
+        const ordered = order.map(layerId => layerById(board, layerId));
+        board.layers = [...ordered.filter(isCalco), ...ordered.filter(item => !isCalco(item))];
+      } else if (input.op === "opacity") {
+        if (!isCalco(layer)) throw new Error("Only the Calco has an opacity");
+        if (!Number.isInteger(input.opacity) || input.opacity < 0 || input.opacity > 100) throw new Error("opacity must be an integer 0–100");
+        // Going to 0 remembers the value it had, so the UI can bring it back with one click.
+        if (input.opacity === 0 && layer.opacity > 0) layer.restoreOpacity = layer.opacity;
+        layer.opacity = input.opacity;
+        versioned = false;
       } else if (input.op === "delete") {
         if (!layer) throw new Error("delete needs a layerId");
-        if (board.layers.length === 1) throw new Error("A board needs at least one layer");
+        if (board.layers.filter(item => !isCalco(item)).length === 1) throw new Error("A board needs at least one layer besides the Calco");
         if (layer.locked) throw new Error(`Layer ${layer.name} is locked`);
         const removedObjects = [...board.paths, ...board.elements].filter(object => object.layerId === layer.id).map(object => object.id);
         board.paths = board.paths.filter(path => path.layerId !== layer.id);
@@ -525,9 +578,9 @@ const server = createServer(async (req, res) => {
         if (input.visible !== undefined) { if (typeof input.visible !== "boolean") throw new Error("visible must be a boolean"); layer.visible = input.visible; }
         if (input.locked !== undefined) { if (typeof input.locked !== "boolean") throw new Error("locked must be a boolean"); layer.locked = input.locked; }
         versioned = false;
-      } else throw new Error("Expected op add, rename, reorder, delete or set");
+      } else throw new Error("Expected op add, rename, reorder, delete, set or opacity");
       if (versioned) { board.version += 1; board.capture = null; snapshot(board); } else persistCurrent(board);
-      const event = record("layers-changed", { boardId: id, version: board.version, op: input.op, layerId: input.layerId ?? result.layerId ?? null, ...(input.op === "set" && { visible: input.visible, locked: input.locked }), ...(input.origin === "mcp" && { agentId: normalizeAgent(input.agent).id }), toolCallId: input.toolCallId });
+      const event = record("layers-changed", { boardId: id, version: board.version, op: input.op, layerId: input.layerId ?? result.layerId ?? null, ...(input.op === "set" && { visible: input.visible, locked: input.locked }), ...(input.op === "opacity" && { opacity: input.opacity }), ...(input.origin === "mcp" && { agentId: normalizeAgent(input.agent).id }), toolCallId: input.toolCallId });
       emitBoardChange(board, event);
       return respondJson(res, 200, { boardId: id, version: board.version, layers: board.layers, ...result });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
@@ -547,6 +600,7 @@ const server = createServer(async (req, res) => {
       // An agent's layer holds only that agent's content: nothing moves into it from the UI, and the person's
       // content never goes into one. Ownership comes before the lock, which binds only the person.
       if (target?.agent && (input.origin === "ui" || objects.some(object => object.author === "human"))) throw new Error(`Layer ${target.name} belongs to an agent; only that agent's content goes in it`);
+      if (isCalco(target) && objects.some(object => object.type !== "image")) throw new Error("The Calco holds only images");
       assertAgentScope(board, input, objects, target);
       if (target?.locked && input.origin === "ui") throw new Error(`Layer ${target.name} is locked`);
       for (const object of objects) if (target) object.layerId = target.id;
@@ -740,37 +794,41 @@ const server = createServer(async (req, res) => {
       if (!["native", "contain", "cover"].includes(fitMode)) throw new Error("Expected fit native, contain or cover");
       const image = pngDimensions(bytes); const fit = imageFit(image, board, fitMode);
       if (fit.rejection) return respondJson(res, 409, { error: fit.rejection, board: { width: board.width, height: board.height }, image, fitsNative: fit.fitsNative, options: fit.options });
-      // An overlay lives in the layer of the agent that adds it, like everything else it writes: it is painted with
-      // that layer (hidden with it, in its place in the order) and only that agent removes it. Overlays saved before
-      // 2026-12-10 have no layer and stay under every layer.
-      const agent = normalizeAgent(input.agent), layerId = agentLayer(board, agent).id;
-      const overlay = { id: `overlay-${randomUUID().slice(0, 8)}`, opacity: Number.isFinite(input.opacity) ? Math.max(0, Math.min(1, input.opacity)) : 0.45, bytes, image, fit: fit.selected, agentId: agent.id, layerId };
-      board.overlays.push(overlay); board.version += 1; board.capture = null; snapshot(board);
-      const event = record("overlay-added", { boardId: id, version: board.version, overlayId: overlay.id, source: input.source, toolCallId: input.toolCallId });
+      // The image goes to the Calco (tracing paper under every layer), owned by this agent, which can then move,
+      // resize or remove it like any of its elements. The Calco's opacity is the person's; an agent's opacity only
+      // sets it when the Calco had no images yet.
+      const agent = normalizeAgent(input.agent), calco = calcoLayer(board);
+      agentLayer(board, agent); // registers the agent (name and colour) as any write does
+      if (Number.isFinite(input.opacity) && !board.elements.some(element => element.layerId === calco.id)) calco.opacity = Math.max(0, Math.min(100, Math.round(input.opacity * 100)));
+      board.nextElementNumber += 1;
+      const element = { id: `e-${board.nextElementNumber}`, ...calcoImage(board, bytes, image, fit.selected.draw, { author: "agent", agentId: agent.id }), z: maxZ(board) + 1 };
+      board.elements.push(element); board.version += 1; board.capture = null; snapshot(board);
+      const event = record("calco-image-added", { boardId: id, version: board.version, elementId: element.id, agentId: agent.id, source: input.source, toolCallId: input.toolCallId });
       emitBoardChange(board, event);
-      return respondJson(res, 201, { boardId: id, version: board.version, overlayId: overlay.id, opacity: overlay.opacity, image, fit: overlay.fit });
+      return respondJson(res, 201, { boardId: id, version: board.version, overlayId: element.id, elementId: element.id, layerId: calco.id, calcoOpacity: calco.opacity, image, fit: fit.selected });
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
+  // An overlay id is now the id of a Calco image: its picture is its asset.
+  const calcoElement = imageId => (board.elements ?? []).find(item => item.id === imageId && item.layerId === calcoLayer(board)?.id);
   const overlayImage = action.match(/^overlays\/([^/]+)\/image$/);
   if (req.method === "GET" && overlayImage) {
-    const overlay = board.overlays.find(item => item.id === overlayImage[1]);
-    if (!overlay) return respondJson(res, 404, { error: "Overlay not found" });
-    res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
-    return res.end(overlay.bytes);
+    const element = calcoElement(overlayImage[1]);
+    if (!element || !validAssetId(element.assetId)) return respondJson(res, 404, { error: "Calco image not found" });
+    res.writeHead(200, { "content-type": element.mime ?? "image/png", "cache-control": "no-store" });
+    return res.end(readFileSync(assetPath(element.assetId)));
   }
   const overlayDelete = action.match(/^overlays\/([^/]+)$/);
   if (req.method === "DELETE" && overlayDelete) {
-    const index = board.overlays.findIndex(item => item.id === overlayDelete[1]);
-    if (index < 0) return respondJson(res, 404, { error: "Overlay not found" });
-    // An agent removes only its own overlays (the request body says who asks; older clients send none).
+    const element = calcoElement(overlayDelete[1]);
+    if (!element) return respondJson(res, 404, { error: "Calco image not found" });
+    // An agent removes only its own Calco images (the request body says who asks; older clients send none).
     let input = {};
     try { input = await readJson(req); } catch { input = {}; }
-    const owner = board.overlays[index].agentId;
-    if (input.origin === "mcp" && owner && owner !== normalizeAgent(input.agent).id) return respondJson(res, 403, { error: `${overlayDelete[1]} belongs to another agent; an agent removes only its own overlays` });
-    const [removed] = board.overlays.splice(index, 1); board.version += 1; board.capture = null; snapshot(board);
-    const event = record("overlay-removed", { boardId: id, version: board.version, overlayId: removed.id });
+    try { assertAgentScope(board, { ...input, origin: input.origin ?? "mcp" }, [element]); } catch (error) { return respondJson(res, 403, { error: String(error) }); }
+    board.elements = board.elements.filter(item => item !== element); board.version += 1; board.capture = null; snapshot(board);
+    const event = record("calco-image-removed", { boardId: id, version: board.version, elementId: element.id });
     emitBoardChange(board, event);
-    return respondJson(res, 200, { boardId: id, version: board.version, removed: removed.id });
+    return respondJson(res, 200, { boardId: id, version: board.version, removed: element.id });
   }
   if (req.method === "POST" && action === "canvas-capture") {
     try {

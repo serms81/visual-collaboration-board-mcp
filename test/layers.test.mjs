@@ -62,8 +62,8 @@ const layerOps = (id, body) => call(`/api/boards/${id}/layers`, { origin: "ui", 
 
 test("a board saved before layers gets Fondo, Dibujo and the unidentified agent's layer with the old painting order, without rewriting the file", async () => {
   const s = await state("board-legacy");
-  assert.deepEqual(s.layers.map(layer => layer.name), ["Fondo", "Dibujo", "Agente sin identificar"]);
-  assert.equal(s.layers[2].agentId, "unidentified");
+  assert.deepEqual(s.layers.map(layer => layer.name), ["Calco", "Fondo", "Dibujo", "Agente sin identificar"], "the Calco is added first, under everything");
+  assert.equal(s.layers[3].agentId, "unidentified");
   const byId = Object.fromEntries([...s.elements, ...s.paths].map(object => [object.id, object]));
   assert.equal(byId["e-2"].layerId, "l-fondo");
   assert.equal(byId["e-1"].layerId, "l-dibujo");
@@ -72,21 +72,21 @@ test("a board saved before layers gets Fondo, Dibujo and the unidentified agent'
   assert.ok(byId["e-2"].z < byId["e-1"].z && byId["e-1"].z < byId["h-1"].z, "images, then shapes, then paths, as before");
   assert.equal(JSON.parse(readFileSync(join(dataDir, "boards", "board-legacy.json"), "utf8")).layers, undefined, "reading does not rewrite the saved file");
   const version = await ok("/api/boards/board-legacy/versions/3");
-  assert.equal(version.layers.length, 3, "saved versions are normalised on read too");
+  assert.equal(version.layers.length, 4, "saved versions are normalised on read too");
 });
 
 test("the person's content goes to the chosen or default layer; the agent's to its own layer on top", async () => {
   const { boardId: id } = await ok("/api/boards", { origin: "mcp", toolCallId: "t", width: 640, height: 400 });
   let s = await state(id);
-  assert.deepEqual(s.layers.map(layer => layer.name), ["Dibujo"]);
+  assert.deepEqual(s.layers.map(layer => layer.name), ["Calco", "Dibujo"]);
   await ok(`/api/boards/${id}/human-paths`, { points: [[1, 1], [10, 10]] });
   await ok(`/api/boards/${id}/agent-paths`, { origin: "mcp", toolCallId: "a", paths: [{ points: [[2, 2], [12, 12]] }] });
   s = await state(id);
-  assert.deepEqual(s.layers.map(layer => layer.name), ["Dibujo", "Agente sin identificar"], "the agent layer is created on top; a request without an identity is the unidentified agent's");
+  assert.deepEqual(s.layers.map(layer => layer.name), ["Calco", "Dibujo", "Agente sin identificar"], "the agent layer is created on top; a request without an identity is the unidentified agent's");
   assert.equal(s.paths.find(path => path.author === "human").layerId, "l-dibujo");
   assert.equal(s.paths.find(path => path.author === "agent").layerId, "l-agente");
   const added = (await layerOps(id, { op: "add", name: "Notas" })).value;
-  assert.deepEqual(added.layers.map(layer => layer.name), ["Dibujo", "Notas", "Agente sin identificar"], "a new layer goes below the agent's");
+  assert.deepEqual(added.layers.map(layer => layer.name), ["Calco", "Dibujo", "Notas", "Agente sin identificar"], "a new layer goes below the agent's");
   await ok(`/api/boards/${id}/elements`, { origin: "ui", toolCallId: "u", layerId: added.layerId, elements: [{ type: "text", x: 5, y: 20, text: "nota" }] });
   assert.equal((await state(id)).elements[0].layerId, added.layerId);
   await ok(`/api/boards/${id}/elements`, { origin: "mcp", toolCallId: "a", layerId: added.layerId, elements: [{ type: "text", x: 5, y: 40, text: "del agente" }] });
@@ -99,7 +99,7 @@ test("each agent gets its own layer, the board's creator first; objects and grou
   const beta = { id: "codex:bbbb2222", label: "Codex · bbbb2222" };
   const { boardId: id } = await ok("/api/boards", { origin: "mcp", agent: alpha, toolCallId: "t" });
   let s = await state(id);
-  assert.deepEqual(s.layers.map(layer => layer.name), ["Dibujo", alpha.label], "the creator's layer exists before it writes");
+  assert.deepEqual(s.layers.map(layer => layer.name), ["Calco", "Dibujo", alpha.label], "the creator's layer exists before it writes");
   assert.deepEqual(s.agents, [{ ...alpha, color: "#cf3b46" }], "the first agent keeps the agents' red");
   await ok(`/api/boards/${id}/agent-paths`, { origin: "mcp", agent: beta, toolCallId: "b", paths: [{ points: [[2, 2], [12, 12]] }] });
   await ok(`/api/boards/${id}/agent-paths`, { origin: "mcp", agent: alpha, toolCallId: "a", paths: [{ points: [[3, 3], [13, 13]] }] });
@@ -109,7 +109,7 @@ test("each agent gets its own layer, the board's creator first; objects and grou
   await ok(`/api/boards/${id}/elements`, { origin: "ui", toolCallId: "u", elements: [{ type: "text", x: 5, y: 60, text: "mía", agentId: alpha.id }] });
   s = await state(id);
   const layerOf = agentId => s.layers.find(layer => layer.agentId === agentId)?.id;
-  assert.deepEqual(s.layers.map(layer => layer.name), ["Dibujo", alpha.label, beta.label, "Agente sin identificar"], "later agents stack on top, in the order they join");
+  assert.deepEqual(s.layers.map(layer => layer.name), ["Calco", "Dibujo", alpha.label, beta.label, "Agente sin identificar"], "later agents stack on top, in the order they join");
   assert.deepEqual(s.agents.map(agent => agent.id), [alpha.id, beta.id, "unidentified"]);
   assert.deepEqual(s.agents.map(agent => agent.color), ["#cf3b46", "#7c3aed", "#cf3b46"], "each identified agent gets the next free colour; unidentified content stays red");
   const colorOf = agentId => s.agents.find(agent => agent.id === agentId).color;
@@ -283,14 +283,15 @@ test("layer operations: rename, reorder and delete are versions; show, hide, loc
   assert.equal((await layerOps(id, { op: "set", layerId: notas, visible: false })).status, 200);
   assert.equal((await state(id)).version, v, "hiding does not create a version");
   assert.equal((await state(id)).layers.find(layer => layer.id === notas).visible, false);
-  assert.equal((await layerOps(id, { op: "reorder", order: [notas, "l-dibujo"] })).status, 200);
-  assert.deepEqual((await state(id)).layers.map(layer => layer.id), [notas, "l-dibujo"]);
+  // The Calco stays first whatever order arrives.
+  assert.equal((await layerOps(id, { op: "reorder", order: [notas, "l-calco", "l-dibujo"] })).status, 200);
+  assert.deepEqual((await state(id)).layers.map(layer => layer.id), ["l-calco", notas, "l-dibujo"]);
   assert.equal((await layerOps(id, { op: "reorder", order: [notas] })).status, 400, "reorder needs every layer");
   assert.equal((await call(`/api/boards/${id}/undo`, { origin: "mcp", toolCallId: "a" })).status, 400, "an agent cannot undo");
   assert.equal((await call(`/api/boards/${id}/redo`, {})).status, 400, "nor can a call without the UI origin");
   assert.equal((await call(`/api/boards/${id}/restore-version`, { origin: "mcp", toolCallId: "a", version: 0 })).status, 400, "nor restore a version");
   await ok(`/api/boards/${id}/undo`, { origin: "ui", toolCallId: "u" });
-  assert.deepEqual((await state(id)).layers.map(layer => layer.id), ["l-dibujo", notas], "undo restores the previous order");
+  assert.deepEqual((await state(id)).layers.map(layer => layer.id), ["l-calco", "l-dibujo", notas], "undo restores the previous order");
   assert.equal((await layerOps(id, { op: "add", name: "  " })).status, 400);
   const deleted = (await layerOps(id, { op: "delete", layerId: notas })).value;
   assert.equal(deleted.removedObjects.length, 1, "deleting a layer deletes its objects");

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.0 — 2026-12-10
+
+Minor version: the MCP contract changes (overlays become Calco images; new `update_elements` tool).
+
+- **The Calco.** Every board has a "Calco" layer: always the last row of the layer list and under everything on the canvas, the board's tracing paper, shared by all agents and holding only images. Its only control is opacity (a 0–100 slider with the percentage beside it; clicking the percentage hides it or brings back the last value). Each image belongs to whoever put it there: an agent moves, resizes or removes only its own; the person edits any of them by hand by making the Calco the active layer, and cannot draw in it while it is active. An image uploaded with the Calco active goes to the Calco. Existing overlays become Calco images on read, keeping their opacity; the "Overlays" checkbox is gone. `get_board_structure` shows the Calco as `layers[0]` with its opacity.
+- **Agents can resize.** New `update_elements` tool: changes the position and size of the agent's own images, rectangles and ellipses, including its Calco images. `add_image_overlay` now adds an image to the Calco and returns its element id; `remove_image_overlay` removes one of your Calco images.
+
 ## 0.17.1 — 2026-12-10
 
 - **Reorder layers with the keyboard.** Alt+Up/Down on a layer moves it up or down, and focus goes with it. The layers note tells all the ways: drag a layer, use its arrows (shown on hover or focus), or Alt+↑/↓.

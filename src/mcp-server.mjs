@@ -24,7 +24,7 @@ function failure(kind, toolCallId, error, extra = {}) {
   record(kind, { toolCallId, ...extra, outcome: "error", error: String(error) });
   return { isError: true, content: [{ type: "text", text: String(error) }] };
 }
-const server = new McpServer({ name: "visual-collaboration-board", version: "0.17.1" }, { capabilities: { resources: { subscribe: true } } });
+const server = new McpServer({ name: "visual-collaboration-board", version: "0.18.0" }, { capabilities: { resources: { subscribe: true } } });
 
 // Who is writing: the MCP client (from the initialize handshake) plus the session that launched this
 // process. Claude Code passes CLAUDE_CODE_SESSION_ID to its MCP servers, but not the session name, so the
@@ -233,7 +233,7 @@ server.registerTool("add_agent_groups", {
 
 server.registerTool("get_board_structure", {
   title: "Get named board structure",
-  description: "Get the canonical versioned board model: dimensions, layers, agents, paths, semantic groups, rich elements, overlays and schema version. Use it to save, inspect or edit the board without requesting a rendered PNG. Each agent edits only its own layer (the one whose agentId is yours). lastHistoryAction is the person's latest undo, redo or version restore, with the objects it removed or brought back and the agents they belong to; if it removed your content, the person undid it: ask before adding it again.",
+  description: "Get the canonical versioned board model: dimensions, layers, agents, paths, semantic groups, rich elements and schema version. layers[0] is always the Calco (calco: true): the shared tracing layer under everything, holding only images, each owned by whoever put it there; its opacity (0–100) is the person's. Use it to save, inspect or edit theboard without requesting a rendered PNG. Each agent edits only its own layer (the one whose agentId is yours). lastHistoryAction is the person's latest undo, redo or version restore, with the objects it removed or brought back and the agents they belong to; if it removed your content, the person undid it: ask before adding it again.",
   inputSchema: z.object({ boardId: z.string().min(1) })
 }, async ({ boardId }) => {
   const toolCallId = randomUUID();
@@ -270,7 +270,7 @@ server.registerTool("add_elements", {
 
 server.registerTool("move_elements", {
   title: "Move board elements",
-  description: "Translate selected rich elements by a delta while preserving ids and author. Only elements in this agent's own layer; another agent's layer is refused. Human elements require allowHuman=true.",
+  description: "Translate selected rich elements by a delta while preserving ids and author. Only elements in this agent's own layer, or this agent's own images in the Calco; another agent's are refused. Human elements require allowHuman=true.",
   inputSchema: z.object({ boardId: z.string().min(1), elementIds: z.array(z.string().min(1)).min(1).max(32), dx: z.number(), dy: z.number(), allowHuman: z.boolean().optional() })
 }, async ({ boardId, elementIds, dx, dy, allowHuman }) => {
   const toolCallId = randomUUID();
@@ -278,9 +278,19 @@ server.registerTool("move_elements", {
   catch (error) { return failure("move_elements-result", toolCallId, error, { boardId, elementIds }); }
 });
 
+server.registerTool("update_elements", {
+  title: "Resize or reposition board elements",
+  description: "Change the box of images, rectangles and ellipses: x, y, width and height in board pixels (an image keeps whatever proportion you give it). Only elements in this agent's own layer, or this agent's own images in the Calco; another agent's are refused. Human elements require allowHuman=true.",
+  inputSchema: z.object({ boardId: z.string().min(1), updates: z.array(z.object({ id: z.string().min(1), x: z.number().optional(), y: z.number().optional(), width: z.number().positive().optional(), height: z.number().positive().optional() })).min(1).max(32), allowHuman: z.boolean().optional() })
+}, async ({ boardId, updates, allowHuman }) => {
+  const toolCallId = randomUUID();
+  try { await ensureBoardServer(); const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/update-elements`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId, updates, allowHuman }) }); const result = await json(response); record("update_elements-result", { toolCallId, boardId, result, outcome: "ok" }); return { content: [{ type: "text", text: JSON.stringify(result) }] }; }
+  catch (error) { return failure("update_elements-result", toolCallId, error, { boardId }); }
+});
+
 server.registerTool("remove_elements", {
   title: "Remove board elements",
-  description: "Remove selected rich elements from this agent's own layer; another agent's layer is refused. Human elements require allowHuman=true; paths are unaffected.",
+  description: "Remove selected rich elements from this agent's own layer, or this agent's own images in the Calco; another agent's are refused. Human elements require allowHuman=true; paths are unaffected.",
   inputSchema: z.object({ boardId: z.string().min(1), elementIds: z.array(z.string().min(1)).min(1).max(32), allowHuman: z.boolean().optional() })
 }, async ({ boardId, elementIds, allowHuman }) => {
   const toolCallId = randomUUID();
@@ -360,8 +370,8 @@ server.registerTool("remove_human_paths", {
 });
 
 server.registerTool("add_image_overlay", {
-  title: "Add a temporary image overlay",
-  description: "Place a PNG reference image in your own layer (painted with it and in its place in the layer order; the person can hide it with that layer), using an explicit fit policy. Default native rejects images that do not fit without mutating the board and returns geometric options. Retry with contain (preserve all, margins) or cover (explicit crop); no silent distortion.",
+  title: "Add an image to the Calco (tracing layer)",
+  description: "Put a PNG reference image in the Calco: the board's tracing layer, always under every other layer, shared by all agents. The image is an element you own (its id is returned as overlayId and elementId): you can move it with move_elements, resize it with update_elements and remove it with remove_elements or remove_image_overlay; other agents cannot touch it, and the person can edit it by hand. The Calco's opacity (layers[0].opacity, 0–100) is the person's: at 0 the Calco is not seen, even in captures. Your opacity (0–1) only sets it when the Calco has no images yet. Uses an explicit fit policy. Default native rejects images that do not fit without mutating the board and returns geometric options. Retry with contain (preserve all, margins) or cover (explicit crop); no silent distortion.",
   inputSchema: z.object({ boardId: z.string().min(1), source: z.enum(["current-capture", "stored-capture", "file"]), captureBoardId: z.string().min(1).optional(), captureVersion: z.number().int().min(0).optional(), filePath: z.string().min(1).optional(), opacity: z.number().min(0).max(1).optional(), fit: z.enum(["native", "contain", "cover"]).optional() })
 }, async ({ boardId, source, captureBoardId, captureVersion, filePath, opacity, fit }) => {
   const toolCallId = randomUUID();
@@ -377,8 +387,8 @@ server.registerTool("add_image_overlay", {
 });
 
 server.registerTool("remove_image_overlay", {
-  title: "Remove an image overlay",
-  description: "Remove one of your image overlays by overlay ID, without removing any human or agent paths. An agent removes only the overlays it added.",
+  title: "Remove one of your Calco images",
+  description: "Remove one of your images from the Calco by its id (overlayId), without touching anything else. An agent removes only the Calco images it added.",
   inputSchema: z.object({ boardId: z.string().min(1), overlayId: z.string().min(1) })
 }, async ({ boardId, overlayId }) => {
   const toolCallId = randomUUID();

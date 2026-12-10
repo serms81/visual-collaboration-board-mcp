@@ -1,6 +1,13 @@
 // Board layers: an ordered list (bottom to top) of { id, name, visible, locked, agent?, agentId? }.
 // Every path and element carries a layerId and a z (order inside its layer).
 export const AGENT_LAYER_ID = "l-agente";
+// The Calco: tracing paper under every layer. One per board, always first (bottom), never reordered, renamed,
+// hidden or deleted. It holds only images, each owned by whoever put it there (an agent or the person); its
+// opacity (0–100, the person's) is the only thing that says how much it shows.
+export const CALCO_LAYER_ID = "l-calco";
+export const CALCO_DEFAULT_OPACITY = 45;
+export const isCalco = layer => layer?.calco === true;
+export const calcoLayer = board => (board.layers ?? []).find(isCalco);
 
 const isImage = element => element?.type === "image";
 
@@ -23,10 +30,17 @@ export function normalizeLayers(state) {
       z += 1;
     }
   }
+  // The Calco exists on every board, first in the list (painted under everything).
+  let calco = calcoLayer(state);
+  if (!calco) calco = { id: CALCO_LAYER_ID, name: "Calco", calco: true, visible: true, locked: false, opacity: CALCO_DEFAULT_OPACITY };
+  calco.opacity = Number.isFinite(calco.opacity) ? Math.max(0, Math.min(100, Math.round(calco.opacity))) : CALCO_DEFAULT_OPACITY;
+  state.layers = [calco, ...state.layers.filter(layer => layer !== calco)];
   const ids = new Set(state.layers.map(layer => layer.id));
+  const firstOrdinary = state.layers.find(layer => !isCalco(layer)) ?? calco;
   let next = maxZ(state) + 1;
   for (const object of [...elements, ...paths]) {
-    if (!ids.has(object.layerId)) object.layerId = object.author === "agent" && ids.has(AGENT_LAYER_ID) ? AGENT_LAYER_ID : state.layers[0].id;
+    // Nothing falls into the Calco by default: an object with no known layer goes to the first ordinary one.
+    if (!ids.has(object.layerId)) object.layerId = object.author === "agent" && ids.has(AGENT_LAYER_ID) ? AGENT_LAYER_ID : firstOrdinary.id;
     if (!Number.isFinite(object.z)) object.z = next++;
   }
   // Agent layers from before agents had an identity hold the unidentified agent's content.
@@ -140,8 +154,8 @@ export function agentBreakdown(board) {
 
 // Where the person's new content goes when the UI does not say: the topmost unlocked layer that is not the agent's.
 export function defaultHumanLayer(board) {
-  const candidates = (board.layers ?? []).filter(layer => !layer.agent && !layer.locked);
-  return candidates.at(-1) ?? board.layers.find(layer => !layer.agent) ?? board.layers[0];
+  const candidates = (board.layers ?? []).filter(layer => !layer.agent && !layer.locked && !isCalco(layer));
+  return candidates.at(-1) ?? board.layers.find(layer => !layer.agent && !isCalco(layer)) ?? null;
 }
 
 // Order of every object for painting and hit-testing: by layer position, then by z.

@@ -1,6 +1,6 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { chromium } from "playwright";
@@ -177,15 +177,16 @@ test("accessibility: a heading, named layer controls, 24 px targets, a safe dele
   // Deleting a layer asks first, on the safe choice; Escape keeps the layer.
   await page.locator("#add-layer").click();
   await page.keyboard.press("Enter");
-  await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 2);
+  // (The Calco's row is always there and is not counted: it cannot be deleted.)
+  await page.waitForFunction(() => document.querySelectorAll(".layer-list li:not(.calco-layer)").length === 2);
   await page.locator(".layer-delete").first().click();
   assert.equal(await page.evaluate(() => document.activeElement.id), "ask-cancel", "the delete-layer dialog opens on Cancelar");
   assert.equal(await page.locator("#ask-ok").getAttribute("class"), "danger-action");
   await page.keyboard.press("Escape");
-  assert.equal(await page.locator(".layer-list li").count(), 2, "Escape keeps the layer");
+  assert.equal(await page.locator(".layer-list li:not(.calco-layer)").count(), 2, "Escape keeps the layer");
   await page.locator(".layer-delete").first().click();
   await page.locator("#ask-ok").click();
-  await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 1);
+  await page.waitForFunction(() => document.querySelectorAll(".layer-list li:not(.calco-layer)").length === 1);
   page.off("dialog", countNative);
   assert.equal(nativeDialogs, 0, "no browser dialog opened");
 });
@@ -288,8 +289,12 @@ test("keyboard: Alt+arrows resize an image, and the layer list is one Tab stop w
   assert.equal(await where(), "1:layer-delete", "End goes to the last");
   await page.keyboard.press("ArrowUp");
   assert.equal(await where(), "0:layer-delete", "Up keeps the column");
+  // Tab leaves the rows in one step, to the Calco's opacity slider (its own stop: its arrows change the value), then out.
   await page.keyboard.press("Tab");
-  assert.equal(await where(), "add-layer", "Tab leaves the list in one step");
+  assert.equal(await page.evaluate(() => document.activeElement.className), "calco-opacity", "Tab goes from the rows to the Calco's slider");
+  await page.keyboard.press("Tab");
+  assert.equal(await where(), "add-layer", "and then leaves the list");
+  await page.keyboard.press("Shift+Tab");
   await page.keyboard.press("Shift+Tab");
   assert.equal(await where(), "0:layer-delete", "and Shift+Tab comes back to where it was");
   // Alt+Up/Down reorder the focused layer, and focus goes with it.
@@ -305,20 +310,50 @@ test("keyboard: Alt+arrows resize an image, and the layer list is one Tab stop w
   assert.match(await page.locator(".layers-section .tool-note").textContent(), /arrastra una capa, o usa sus flechas; con el teclado, Alt\+↑\/↓/, "the note tells both ways");
 });
 
-test("an agent's overlay is painted with its layer and hides with it", async () => {
-  const agent = { id: "codex:overlay", label: "Codex · overlay" };
-  const { boardId } = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ov", width: 320, height: 240 }) })).json();
-  await fetch(`${base}/api/boards/${boardId}/canvas-capture`, { method: "POST", headers: { "content-type": "image/png", "x-board-version": "0" }, body: solidPng(320, 240, [255, 0, 0]) });
-  const added = await fetch(`${base}/api/boards/${boardId}/overlays`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ov-add", source: "current-capture", fit: "native", opacity: 1 }) });
+test("the Calco: an agent's photo under the person's strokes, opacity by slider (0 hides it, the percentage brings it back), editable only with the Calco active, no drawing in it", async () => {
+  const agent = { id: "codex:calco", label: "Codex · calco" };
+  const { boardId } = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ca", width: 320, height: 240 }) })).json();
+  const file = join(dataDir, "rojo-calco.png"); writeFileSync(file, solidPng(320, 240, [255, 0, 0]));
+  const added = await fetch(`${base}/api/boards/${boardId}/overlays`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ca-add", source: "file", filePath: file, fit: "native", opacity: 1 }) });
   assert.equal(added.status, 201);
+  const { elementId } = await added.json();
+  // The person draws a thick stroke across it, in their own layer (the agent's layer is above it).
+  await fetch(`${base}/api/boards/${boardId}/human-paths`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ points: [[40, 60], [300, 60]], width: 12 }) });
   await page.goto(`${base}/boards/${boardId}`);
   await page.getByText("Board cargado").waitFor();
-  const pixel = () => page.evaluate(() => Array.from(ctx.getImageData(170, 130, 1, 1).data.slice(0, 3)));
+  const pixel = (x, y) => page.evaluate(([x, y]) => Array.from(ctx.getImageData(x, y, 1, 1).data.slice(0, 3)), [x, y]);
   await page.waitForFunction(() => ctx.getImageData(170, 130, 1, 1).data[1] < 50);
-  assert.deepEqual(await pixel(), [255, 0, 0], "the overlay is painted");
-  await page.locator("li.agent-layer .layer-eye").click();
+  assert.deepEqual(await pixel(170, 130), [255, 0, 0], "the Calco image shows (at 100 %, the opacity the agent asked for an empty Calco)");
+  assert.deepEqual(await pixel(170, 60), [0x24, 0x59, 0xa6], "the person's stroke is on top of it, untinted");
+  assert.equal(await page.locator("#layer-list li").last().getAttribute("class"), "calco-layer", "the Calco's row is the last one");
+  // The slider sets the opacity; 0 hides it; the percentage brings back the last value.
+  await page.locator(".calco-opacity").fill("0");
   await page.waitForFunction(() => ctx.getImageData(170, 130, 1, 1).data[1] > 200);
-  assert.deepEqual(await pixel(), [255, 255, 255], "hiding the agent's layer hides its overlay");
+  assert.deepEqual(await pixel(170, 130), [255, 255, 255], "at 0 % the Calco is not seen");
+  await page.waitForFunction(async id => (await (await fetch(`/api/boards/${id}/state`)).json()).layers[0].opacity === 0, boardId);
+  await page.locator(".layer-opacity").click();
+  await page.waitForFunction(() => ctx.getImageData(170, 130, 1, 1).data[1] < 50);
+  assert.equal(await page.locator(".layer-opacity").textContent(), "100 %", "the percentage brought back 100 %");
+  // Not editable while the Calco is not active; editable, even the agent's image, once it is.
+  await page.locator("#select-mode").click();
+  const box = await page.locator("#board").boundingBox();
+  await page.mouse.click(box.x + 170, box.y + 130);
+  assert.equal(await page.evaluate(() => selected?.object?.id ?? null), null, "with another layer active, the Calco image cannot be selected");
+  await page.locator(".calco-layer .layer-name").click();
+  await page.locator("#select-mode").click();
+  await page.mouse.click(box.x + 170, box.y + 130);
+  assert.equal(await page.evaluate(() => selected?.object?.id ?? null), elementId, "with the Calco active, the person selects the agent's image");
+  // No drawing in the Calco.
+  await page.locator("#draw-mode").click();
+  await page.mouse.move(box.x + 50, box.y + 200); await page.mouse.down(); await page.mouse.move(box.x + 150, box.y + 210); await page.mouse.up();
+  assert.match(await page.locator("#activity").textContent(), /El calco solo recoge imágenes/, "drawing with the Calco active says why it cannot");
+  assert.equal((await json(`/api/boards/${boardId}/state`)).paths.length, 1, "and draws nothing");
+  // The person can delete the agent's image from the Calco.
+  await page.locator("#select-mode").click();
+  await page.mouse.click(box.x + 170, box.y + 130);
+  await page.locator("#delete").click();
+  await page.locator("#delete-confirm").click();
+  await page.waitForFunction(async id => !(await (await fetch(`/api/boards/${id}/state`)).json()).elements.length, boardId);
 });
 
 test("an agent's layer and the Agentes list show only its session; the client is in the tooltip and the accessible name", async () => {

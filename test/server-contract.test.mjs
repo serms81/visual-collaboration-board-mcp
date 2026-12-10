@@ -66,24 +66,43 @@ test("capture, history, overlays, listings and model representations", async () 
   assert.equal(removed.ok, true);
 });
 
-test("an overlay lives in its agent's layer: painted with it in the SVG, removable only by that agent; old ones stay under every layer", async () => {
+test("the Calco: shared tracing layer under everything; each image owned; only images; the person's opacity; old overlays become Calco images", async () => {
   const alpha = { id: "codex:alpha", label: "Codex · alpha" }, beta = { id: "claude-code:beta", label: "Claude Code · beta" };
-  const { boardId } = await post("/api/boards", { origin: "mcp", agent: alpha, toolCallId: "ov-create", width: 320, height: 240 });
-  await ok(`/api/boards/${boardId}/canvas-capture`, { method: "POST", headers: { "content-type": "image/png", "x-board-version": "0" }, body: renderPng({ width: 320, height: 240, paths: [], elements: [], overlays: [] }) });
-  const added = await post(`/api/boards/${boardId}/overlays`, { origin: "mcp", agent: alpha, toolCallId: "ov-add", source: "current-capture", fit: "native" });
-  const state = await ok(`/api/boards/${boardId}/state`);
-  const layer = state.layers.find(l => l.agentId === alpha.id);
-  assert.deepEqual(state.overlays.map(o => [o.id, o.agentId, o.layerId]), [[added.overlayId, alpha.id, layer.id]], "the overlay records its agent and that agent's layer");
-  const svg = await (await fetch(`${base}/api/boards/${boardId}/svg`)).text();
-  const group = svg.match(new RegExp(`<g id="layer-${layer.id}"[^>]*>(.*?)</g>`))?.[1] ?? "";
-  assert.match(group, new RegExp(`data-overlay-id="${added.overlayId}"`), "the SVG paints it inside its layer's group");
-  const del = (agent) => fetch(`${base}/api/boards/${boardId}/overlays/${added.overlayId}`, { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ov-del" }) });
+  const { boardId } = await post("/api/boards", { origin: "mcp", agent: alpha, toolCallId: "ca-create", width: 320, height: 240 });
+  const png = renderPng({ width: 100, height: 50, paths: [], elements: [], overlays: [] });
+  const file = join(dataDir, "calco.png"); writeFileSync(file, png);
+  const added = await post(`/api/boards/${boardId}/overlays`, { origin: "mcp", agent: alpha, toolCallId: "ca-add", source: "file", filePath: file, fit: "native", opacity: 0.3 });
+  let state = await ok(`/api/boards/${boardId}/state`);
+  const calco = state.layers[0];
+  assert.deepEqual([calco.id, calco.name, calco.calco, calco.opacity], ["l-calco", "Calco", true, 30], "every board has the Calco first; the first image's opacity starts it");
+  const image = state.elements.find(e => e.id === added.overlayId);
+  assert.deepEqual([image.type, image.layerId, image.author, image.agentId, image.width, image.height], ["image", "l-calco", "agent", alpha.id, 100, 50], "the overlay is an image element in the Calco, owned by its agent");
+  // Its agent moves and resizes it like any element; another agent cannot touch it.
+  const mcp = (path, agent, body) => fetch(`${base}/api/boards/${boardId}/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ca", ...body }) });
+  assert.equal((await mcp("move-elements", alpha, { elementIds: [image.id], dx: 10, dy: 5 })).status, 200, "its agent moves it");
+  assert.equal((await mcp("update-elements", alpha, { updates: [{ id: image.id, width: 120, height: 60 }] })).status, 200, "and resizes it");
+  assert.equal((await mcp("move-elements", beta, { elementIds: [image.id], dx: 1, dy: 1, allowHuman: true })).status, 400, "another agent cannot move it, even with allowHuman: the Calco's owner rule stops it");
+  // Only images, and only the person sets the opacity, which the SVG follows.
+  assert.equal((await fetch(`${base}/api/boards/${boardId}/human-paths`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ points: [[1, 1], [9, 9]], layerId: "l-calco" }) })).status, 400, "no strokes in the Calco");
+  assert.equal((await mcp("layers", alpha, { op: "opacity", layerId: "l-calco", opacity: 80 })).status, 400, "an agent cannot set its opacity");
+  for (const op of [{ op: "rename", name: "x" }, { op: "delete" }, { op: "set", visible: false }]) assert.equal((await fetch(`${base}/api/boards/${boardId}/layers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "ui", toolCallId: "u", layerId: "l-calco", ...op }) })).status, 400, `the Calco cannot ${op.op}`);
+  await post(`/api/boards/${boardId}/layers`, { origin: "ui", toolCallId: "u", op: "opacity", layerId: "l-calco", opacity: 0 });
+  state = await ok(`/api/boards/${boardId}/state`);
+  assert.deepEqual([state.layers[0].opacity, state.layers[0].restoreOpacity], [0, 30], "going to 0 remembers the previous opacity");
+  let svg = await (await fetch(`${base}/api/boards/${boardId}/svg`)).text();
+  assert.match(svg, /^<svg[^>]*><rect[^>]*\/><g id="layer-l-calco"[^>]*data-layer-calco="true" opacity="0" display="none"/, "the Calco is the first group, hidden at 0");
+  await post(`/api/boards/${boardId}/layers`, { origin: "ui", toolCallId: "u", op: "opacity", layerId: "l-calco", opacity: 55 });
+  svg = await (await fetch(`${base}/api/boards/${boardId}/svg`)).text();
+  assert.match(svg, /<g id="layer-l-calco"[^>]*opacity="0.55"/);
+  const del = agent => fetch(`${base}/api/boards/${boardId}/overlays/${image.id}`, { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ca-del" }) });
   assert.equal((await del(beta)).status, 403, "another agent cannot remove it");
   assert.equal((await del(alpha)).status, 200, "its agent can");
-  // An overlay saved before overlays had layers has no layerId: it stays under every layer group.
-  const { renderSvg } = await import("../src/svg.mjs");
-  const legacy = renderSvg({ width: 10, height: 10, layers: [{ id: "l-1", name: "Dibujo" }], paths: [], elements: [], overlays: [{ id: "old", opacity: 0.5, bytes: Buffer.from("x") }] });
-  assert.ok(legacy.indexOf('data-overlay-id="old"') < legacy.indexOf("<g "), "a layerless overlay is painted before (under) the layers");
+  // A saved version from before the Calco: its overlays become Calco images on read, with their asset and opacity.
+  writeFileSync(join(dataDir, "states", `${boardId}-v99.json`), JSON.stringify({ id: boardId, width: 320, height: 240, version: 99, paths: [], elements: [], layers: [{ id: "l-dibujo", name: "Dibujo", visible: true, locked: false }], overlays: [{ id: "overlay-old1", opacity: 0.6, image: { width: 100, height: 50 }, fit: { draw: { x: 0, y: 0, width: 100, height: 50 } }, data: png.toString("base64") }] }));
+  const old = await ok(`/api/boards/${boardId}/versions/99`);
+  const migrated = old.elements.find(e => e.id === "overlay-old1");
+  assert.deepEqual([old.layers[0].id, old.layers[0].opacity, migrated?.layerId, migrated?.agentId, old.overlays.length], ["l-calco", 60, "l-calco", "unidentified", 0], "an old overlay is a Calco image now, owned by no identified agent");
+  assert.equal((await fetch(`${base}/api/assets/${migrated.assetId}`)).status, 200, "its picture became an asset");
 });
 
 test("human paths reject MCP deletion until force is explicit and remain undoable", async () => {

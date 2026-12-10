@@ -32,15 +32,6 @@ const objectSvg = ({ kind, object }, assetUrl) => kind === "path" ? pathSvg(obje
 // in the file with display="none". A board without layers keeps the old flat order.
 export function renderSvg(board, { assetUrl = assetId => `/api/assets/${assetId}` } = {}) {
   const parts = [`<rect width="${board.width}" height="${board.height}" fill="white"/>`];
-  const overlaySvg = overlay => {
-    if (!overlay.bytes?.length) return "";
-    const draw = overlay.fit?.draw ?? { x: 0, y: 0, width: board.width, height: board.height };
-    return `<image data-overlay-id="${escape(overlay.id)}" x="${draw.x}" y="${draw.y}" width="${draw.width}" height="${draw.height}" opacity="${overlay.opacity}" href="data:image/png;base64,${overlay.bytes.toString("base64")}"/>`;
-  };
-  // An overlay with a layer goes first inside that layer's group; one without (saved before layers had overlays)
-  // stays under every layer.
-  const layerIds = new Set((board.layers ?? []).map(layer => layer.id));
-  for (const overlay of board.overlays ?? []) if (!layerIds.has(overlay.layerId)) parts.push(overlaySvg(overlay));
   if (board.layers?.length) {
     const ordered = paintOrder(board);
     for (const layer of board.layers) {
@@ -48,8 +39,9 @@ export function renderSvg(board, { assetUrl = assetId => `/api/assets/${assetId}
       if (layer.visible === false) attrs.push(`display="none"`);
       if (layer.locked) attrs.push(`sodipodi:insensitive="true"`);
       if (layer.agent) attrs.push(`data-layer-agent="true"`);
-      const overlays = (board.overlays ?? []).filter(overlay => overlay.layerId === layer.id).map(overlaySvg).join("");
-      parts.push(`<g ${attrs.join(" ")}>${overlays}${ordered.filter(item => item.object.layerId === layer.id).map(item => objectSvg(item, assetUrl)).join("")}</g>`);
+      // The Calco, always the first group (under every layer), shows at its opacity; at 0 it is not drawn at all.
+      if (layer.calco) { attrs.push(`data-layer-calco="true"`, `opacity="${(layer.opacity ?? 45) / 100}"`); if (layer.opacity === 0) attrs.push(`display="none"`); }
+      parts.push(`<g ${attrs.join(" ")}>${ordered.filter(item => item.object.layerId === layer.id).map(item => objectSvg(item, assetUrl)).join("")}</g>`);
     }
   } else {
     for (const item of [
