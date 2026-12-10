@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.17.0 — 2026-12-10
+
+Minor version: overlays gain fields (`agentId`, `layerId`) and who may remove them changes.
+
+- **The canvas works with the keyboard.** Tab reaches the canvas; Enter selects the first object you can edit; Tab and Shift+Tab go to the next and previous, and past the ends leave the canvas; arrows move it (Shift: 10 px; with snap, one grid cell); Delete asks to delete it; Shift+F10 or the Menu key open its menu; Escape clears the selection; Alt+arrows resize an image (with Shift, without keeping its proportion). Freehand drawing still needs a mouse or pen.
+- **Whose each thing is, in words.** Selecting an object says in the activity line what it is and whose ("rectángulo e-1, de la persona"); in select mode, hovering any object shows the same as a tooltip, also when it sits in a locked layer.
+- **An agent's overlay lives in its layer.** A reference image an agent adds goes into that agent's layer: it is painted in that layer's place in the order and hides with it, and only that agent can remove it (`remove_image_overlay` now sends who asks; another agent gets a 403). Existing overlays have no layer and stay under every layer.
+- **The layer list is one Tab stop.** It used to be six per layer; now Tab enters it and the arrows walk it (up and down between layers, left and right across a row's buttons). A board with five layers goes from 47 Tab stops to 21.
+
 ## 0.16.3 — 2026-12-08
 
 - **Filter field contrast.** Control outlines reached 3:1 on white but only 2.97:1 on the grey page background, where the index's filter field sits; they are a touch darker and reach 3.1:1.

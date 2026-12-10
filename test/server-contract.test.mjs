@@ -66,6 +66,26 @@ test("capture, history, overlays, listings and model representations", async () 
   assert.equal(removed.ok, true);
 });
 
+test("an overlay lives in its agent's layer: painted with it in the SVG, removable only by that agent; old ones stay under every layer", async () => {
+  const alpha = { id: "codex:alpha", label: "Codex · alpha" }, beta = { id: "claude-code:beta", label: "Claude Code · beta" };
+  const { boardId } = await post("/api/boards", { origin: "mcp", agent: alpha, toolCallId: "ov-create", width: 320, height: 240 });
+  await ok(`/api/boards/${boardId}/canvas-capture`, { method: "POST", headers: { "content-type": "image/png", "x-board-version": "0" }, body: renderPng({ width: 320, height: 240, paths: [], elements: [], overlays: [] }) });
+  const added = await post(`/api/boards/${boardId}/overlays`, { origin: "mcp", agent: alpha, toolCallId: "ov-add", source: "current-capture", fit: "native" });
+  const state = await ok(`/api/boards/${boardId}/state`);
+  const layer = state.layers.find(l => l.agentId === alpha.id);
+  assert.deepEqual(state.overlays.map(o => [o.id, o.agentId, o.layerId]), [[added.overlayId, alpha.id, layer.id]], "the overlay records its agent and that agent's layer");
+  const svg = await (await fetch(`${base}/api/boards/${boardId}/svg`)).text();
+  const group = svg.match(new RegExp(`<g id="layer-${layer.id}"[^>]*>(.*?)</g>`))?.[1] ?? "";
+  assert.match(group, new RegExp(`data-overlay-id="${added.overlayId}"`), "the SVG paints it inside its layer's group");
+  const del = (agent) => fetch(`${base}/api/boards/${boardId}/overlays/${added.overlayId}`, { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ov-del" }) });
+  assert.equal((await del(beta)).status, 403, "another agent cannot remove it");
+  assert.equal((await del(alpha)).status, 200, "its agent can");
+  // An overlay saved before overlays had layers has no layerId: it stays under every layer group.
+  const { renderSvg } = await import("../src/svg.mjs");
+  const legacy = renderSvg({ width: 10, height: 10, layers: [{ id: "l-1", name: "Dibujo" }], paths: [], elements: [], overlays: [{ id: "old", opacity: 0.5, bytes: Buffer.from("x") }] });
+  assert.ok(legacy.indexOf('data-overlay-id="old"') < legacy.indexOf("<g "), "a layerless overlay is painted before (under) the layers");
+});
+
 test("human paths reject MCP deletion until force is explicit and remain undoable", async () => {
   const created = await post("/api/boards", { origin: "mcp", toolCallId: "human-lock-create", width: 640, height: 400 });
   const id = created.boardId;

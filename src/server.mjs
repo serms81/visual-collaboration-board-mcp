@@ -96,7 +96,7 @@ function readBody(req, limit = 2_000_000) {
 async function readJson(req) { return JSON.parse((await readBody(req, 1_000_000)).toString("utf8")); }
 function persistCurrent(board) {
   const { capture, subscribers, ...value } = board;
-  value.overlays = board.overlays.map(({ id, opacity, fit, image, bytes }) => ({ id, opacity, fit, image, data: bytes?.toString("base64") ?? null }));
+  value.overlays = board.overlays.map(({ id, opacity, fit, image, agentId, layerId, bytes }) => ({ id, opacity, fit, image, agentId, layerId, data: bytes?.toString("base64") ?? null }));
   writeFileSync(join(evidenceDir, "boards", `${board.id}.json`), JSON.stringify(value, null, 2) + "\n");
 }
 // The highest version number this board has saved, including versions an undo left out of the branch.
@@ -125,7 +125,7 @@ function snapshot(board, { trackHistory = true, writeState = true } = {}) {
     board.highestVersion = Math.max(board.highestVersion, board.version);
   }
   const { capture, subscribers, ...value } = board;
-  value.overlays = board.overlays.map(({ id, opacity, fit, image, bytes }) => ({ id, opacity, fit, image, data: bytes?.toString("base64") ?? null }));
+  value.overlays = board.overlays.map(({ id, opacity, fit, image, agentId, layerId, bytes }) => ({ id, opacity, fit, image, agentId, layerId, data: bytes?.toString("base64") ?? null }));
   if (writeState) writeFileSync(join(evidenceDir, "states", `${board.id}-v${board.version}.json`), JSON.stringify(value, null, 2) + "\n");
   writeFileSync(join(evidenceDir, "boards", `${board.id}.json`), JSON.stringify(value, null, 2) + "\n");
 }
@@ -246,7 +246,7 @@ function loadBoards() {
       if (!value?.id || !Number.isInteger(value.width) || !Number.isInteger(value.height)) continue;
       const persistedVersions = readdirSync(join(evidenceDir, "states")).filter(name => name.startsWith(`${value.id}-v`) && name.endsWith(".json")).map(name => Number(name.match(/-v(\d+)\.json$/)?.[1])).filter(Number.isInteger).sort((a, b) => a - b);
       const historyVersions = value.historyVersions ?? (persistedVersions.length ? persistedVersions : [value.version]);
-      boards.set(value.id, { ...value, grid: value.grid ?? { size: 24, snap: false }, elements: value.elements ?? [], nextElementNumber: value.nextElementNumber ?? 0, historyVersions, historyCursor: value.historyCursor ?? Math.max(0, historyVersions.length - 1), capture: null, subscribers: new Set(), overlays: (value.overlays ?? []).map(({ id, opacity, fit, image, data }) => ({ id, opacity, fit, image, bytes: data ? Buffer.from(data, "base64") : Buffer.alloc(0) })) });
+      boards.set(value.id, { ...value, grid: value.grid ?? { size: 24, snap: false }, elements: value.elements ?? [], nextElementNumber: value.nextElementNumber ?? 0, historyVersions, historyCursor: value.historyCursor ?? Math.max(0, historyVersions.length - 1), capture: null, subscribers: new Set(), overlays: (value.overlays ?? []).map(({ id, opacity, fit, image, agentId, layerId, data }) => ({ id, opacity, fit, image, agentId, layerId, bytes: data ? Buffer.from(data, "base64") : Buffer.alloc(0) })) });
     } catch (error) { record("board-load-failed", { filename, error: String(error) }); }
   }
 }
@@ -281,7 +281,7 @@ function applyHistoryVersion(board, version) {
   const historyVersions = board.historyVersions;
   const historyCursor = board.historyCursor;
   Object.assign(board, saved, { version: saved.version, historyVersions, historyCursor, historyLog: board.historyLog, highestVersion: board.highestVersion, agents: board.agents ?? saved.agents, capture: null, subscribers,
-    overlays: (saved.overlays ?? []).map(({ id, opacity, fit, image, data }) => ({ id, opacity, fit, image, bytes: data ? Buffer.from(data, "base64") : Buffer.alloc(0) })) });
+    overlays: (saved.overlays ?? []).map(({ id, opacity, fit, image, agentId, layerId, data }) => ({ id, opacity, fit, image, agentId, layerId, bytes: data ? Buffer.from(data, "base64") : Buffer.alloc(0) })) });
   persistCurrent(board);
 }
 
@@ -344,7 +344,7 @@ const server = createServer(async (req, res) => {
     record("board-closed", { boardId: id, version: board.version });
     return respondJson(res, 200, { boardId: id, closed: true });
   }
-  if (req.method === "GET" && action === "state") return respondJson(res, 200, { id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, historyVersions: board.historyVersions ?? [board.version], historyCursor: board.historyCursor ?? 0, layers: board.layers, agents: board.agents ?? [], paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
+  if (req.method === "GET" && action === "state") return respondJson(res, 200, { id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, historyVersions: board.historyVersions ?? [board.version], historyCursor: board.historyCursor ?? 0, layers: board.layers, agents: board.agents ?? [], paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image, agentId, layerId }) => ({ id: overlayId, opacity, fit, image, agentId, layerId })) });
   if (req.method === "POST" && action === "grid") {
     try {
       const input = await readJson(req);
@@ -667,7 +667,7 @@ const server = createServer(async (req, res) => {
     } catch (error) { return respondJson(res, 400, { error: String(error) }); }
   }
   if (req.method === "GET" && action === "structure") {
-    return respondJson(res, 200, { format: "vcb-board-structure", schemaVersion: 1, id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, layers: board.layers, agents: board.agents ?? [], lastHistoryAction: board.historyLog?.at(-1) ?? null, groups: board.groups, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image }) => ({ id: overlayId, opacity, fit, image })) });
+    return respondJson(res, 200, { format: "vcb-board-structure", schemaVersion: 1, id, width: board.width, height: board.height, version: board.version, grid: board.grid ?? { size: 24, snap: false }, layers: board.layers, agents: board.agents ?? [], lastHistoryAction: board.historyLog?.at(-1) ?? null, groups: board.groups, paths: board.paths, elements: board.elements ?? [], overlays: board.overlays.map(({ id: overlayId, opacity, fit, image, agentId, layerId }) => ({ id: overlayId, opacity, fit, image, agentId, layerId })) });
   }
   if (req.method === "POST" && action === "remove-agent-groups") {
     try {
@@ -740,7 +740,11 @@ const server = createServer(async (req, res) => {
       if (!["native", "contain", "cover"].includes(fitMode)) throw new Error("Expected fit native, contain or cover");
       const image = pngDimensions(bytes); const fit = imageFit(image, board, fitMode);
       if (fit.rejection) return respondJson(res, 409, { error: fit.rejection, board: { width: board.width, height: board.height }, image, fitsNative: fit.fitsNative, options: fit.options });
-      const overlay = { id: `overlay-${randomUUID().slice(0, 8)}`, opacity: Number.isFinite(input.opacity) ? Math.max(0, Math.min(1, input.opacity)) : 0.45, bytes, image, fit: fit.selected };
+      // An overlay lives in the layer of the agent that adds it, like everything else it writes: it is painted with
+      // that layer (hidden with it, in its place in the order) and only that agent removes it. Overlays saved before
+      // 2026-12-10 have no layer and stay under every layer.
+      const agent = normalizeAgent(input.agent), layerId = agentLayer(board, agent).id;
+      const overlay = { id: `overlay-${randomUUID().slice(0, 8)}`, opacity: Number.isFinite(input.opacity) ? Math.max(0, Math.min(1, input.opacity)) : 0.45, bytes, image, fit: fit.selected, agentId: agent.id, layerId };
       board.overlays.push(overlay); board.version += 1; board.capture = null; snapshot(board);
       const event = record("overlay-added", { boardId: id, version: board.version, overlayId: overlay.id, source: input.source, toolCallId: input.toolCallId });
       emitBoardChange(board, event);
@@ -758,6 +762,11 @@ const server = createServer(async (req, res) => {
   if (req.method === "DELETE" && overlayDelete) {
     const index = board.overlays.findIndex(item => item.id === overlayDelete[1]);
     if (index < 0) return respondJson(res, 404, { error: "Overlay not found" });
+    // An agent removes only its own overlays (the request body says who asks; older clients send none).
+    let input = {};
+    try { input = await readJson(req); } catch { input = {}; }
+    const owner = board.overlays[index].agentId;
+    if (input.origin === "mcp" && owner && owner !== normalizeAgent(input.agent).id) return respondJson(res, 403, { error: `${overlayDelete[1]} belongs to another agent; an agent removes only its own overlays` });
     const [removed] = board.overlays.splice(index, 1); board.version += 1; board.capture = null; snapshot(board);
     const event = record("overlay-removed", { boardId: id, version: board.version, overlayId: removed.id });
     emitBoardChange(board, event);

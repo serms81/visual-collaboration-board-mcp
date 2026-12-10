@@ -12,6 +12,10 @@ const { ensureBoardServer, closeBoardServer } = await import("../src/server.mjs"
 await ensureBoardServer();
 const base = "http://127.0.0.1:4230";
 const json = async path => (await fetch(`${base}${path}`)).json();
+// A solid-colour PNG, for overlays and images in the tests.
+const { deflateSync, crc32 } = await import("node:zlib");
+const pngChunk = (type, data) => { const length = Buffer.alloc(4), crc = Buffer.alloc(4); length.writeUInt32BE(data.length); crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type), data]))); return Buffer.concat([length, Buffer.from(type), data, crc]); };
+const solidPng = (w, h, [r, g, b]) => { const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: w }, () => [r, g, b]).flat())]); const header = Buffer.alloc(13); header.writeUInt32BE(w); header.writeUInt32BE(h, 4); header[8] = 8; header[9] = 2; return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk("IHDR", header), pngChunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: h }, () => row)))), pngChunk("IEND", Buffer.alloc(0))]); };
 const board = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId: "browser-e2e", width: 900, height: 600 }) })).json();
 const browser = await chromium.launch({ headless: true, executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", args: ["--no-sandbox"] });
 const page = await browser.newPage({ viewport: { width: 1100, height: 850 } });
@@ -184,6 +188,126 @@ test("accessibility: a heading, named layer controls, 24 px targets, a safe dele
   await page.waitForFunction(() => document.querySelectorAll(".layer-list li").length === 1);
   page.off("dialog", countNative);
   assert.equal(nativeDialogs, 0, "no browser dialog opened");
+});
+
+test("the canvas works with the keyboard: select, cycle, move, menu, delete, and Tab leaves it", async () => {
+  const { boardId } = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId: "keys", width: 640, height: 400 }) })).json();
+  const post = (path, body) => fetch(`${base}/api/boards/${boardId}/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  await post("elements", { origin: "ui", toolCallId: "keys-a", elements: [{ type: "rectangle", x: 100, y: 100, width: 80, height: 60 }, { type: "rectangle", x: 300, y: 100, width: 80, height: 60 }] });
+  // An agent's object sits in its locked layer: the keyboard must skip it, as the mouse does.
+  await post("elements", { origin: "mcp", toolCallId: "keys-agent", agent: { id: "codex:keys", label: "Codex · keys" }, elements: [{ type: "text", x: 40, y: 300, text: "del agente" }] });
+  const elements = async () => (await (await fetch(`${base}/api/boards/${boardId}/state`)).json()).elements;
+  const focused = () => page.evaluate(() => document.activeElement.id || document.activeElement.className);
+  const selectedId = () => page.evaluate(() => selected?.object?.id ?? null);
+  await page.goto(`${base}/boards/${boardId}`);
+  await page.getByText("Board cargado").waitFor();
+  await page.locator("#board").focus();
+  await page.keyboard.press("Enter");
+  const [first, second] = (await elements()).filter(e => e.author === "human");
+  assert.equal(await selectedId(), first.id, "Intro selects the first editable object");
+  assert.match(await page.locator("#activity").textContent(), /rectángulo e-\d+, de la persona/, "the activity line says what is selected and whose it is, in words");
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(id => selected?.object?.id === id && selected.object.x === 101, first.id);
+  await page.keyboard.press("Shift+ArrowDown");
+  await page.waitForFunction(id => selected?.object?.y === 110, first.id);
+  assert.deepEqual((await elements()).filter(e => e.id === first.id).map(e => [e.x, e.y]), [[101, 110]], "arrows move it on the server (Shift: 10 px)");
+  await page.keyboard.press("Tab");
+  assert.equal(await selectedId(), second.id, "Tab goes to the next object and keeps focus on the canvas");
+  assert.equal(await focused(), "board");
+  await page.keyboard.press("Shift+F10");
+  assert.equal(await page.locator("#image-menu").isHidden(), false, "Mayús+F10 opens the object menu");
+  assert.equal(await page.evaluate(() => !!document.activeElement.closest("#image-menu")), true, "focus is in the menu");
+  await page.keyboard.press("Escape");
+  assert.equal(await focused(), "board", "closing the menu returns focus to the canvas");
+  await page.keyboard.press("Delete");
+  assert.equal(await focused(), "delete-cancel", "Supr asks first, on Cancelar");
+  await page.keyboard.press("Escape");
+  assert.equal(await focused(), "board", "and focus comes back");
+  await page.keyboard.press("Delete");
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(150);
+  assert.equal((await elements()).some(e => e.id === second.id), false, "confirming deletes it");
+  await page.locator("#board").focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await selectedId(), first.id, "the agent's text was skipped: only the person's object is left to select");
+  await page.keyboard.press("Tab");
+  assert.equal(await selectedId(), null, "past the last object, Tab clears the selection");
+  assert.notEqual(await focused(), "board", "and leaves the canvas: focus is never trapped");
+  // Authorship is not only a colour (1.4.1): hovering an object in select mode names its author, even when locked.
+  await page.locator("#zoom-reset").click();
+  await page.locator("#select-mode").click();
+  const box = await page.locator("#board").boundingBox();
+  await page.mouse.move(box.x + 60, box.y + 292);
+  assert.equal(await page.locator("#board").getAttribute("title"), "texto e-3, de Codex · keys (en una capa bloqueada)");
+  await page.locator("#draw-mode").click();
+  assert.equal(await page.locator("#board").getAttribute("title"), "", "changing tool clears it");
+});
+
+test("keyboard: Alt+arrows resize an image, and the layer list is one Tab stop walked with arrows", async () => {
+  const { boardId } = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", toolCallId: "rk", width: 640, height: 400 }) })).json();
+  for (const name of ["Notas", "Fondo"]) await fetch(`${base}/api/boards/${boardId}/layers`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "ui", toolCallId: `rk-${name}`, op: "add", name }) });
+  await page.goto(`${base}/boards/${boardId}`);
+  await page.getByText("Board cargado").waitFor();
+  await page.locator("#image-file").setInputFiles({ name: "rojo.png", mimeType: "image/png", buffer: solidPng(100, 50, [200, 0, 0]) });
+  const image = async () => (await json(`/api/boards/${boardId}/state`)).elements.find(e => e.type === "image");
+  for (let i = 0; i < 40 && !(await image()); i++) await page.waitForTimeout(100);
+  const before = await image();
+  assert.ok(before, "the image was added");
+  // A key that arrives while the previous change is still saving is dropped on purpose: wait for the canvas to be free.
+  const idle = () => page.waitForFunction(() => !keyMoving);
+  await page.locator("#board").focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Alt+ArrowRight");
+  await page.waitForFunction(id => selected?.object?.id === id && selected.object.width !== undefined, before.id);
+  for (let i = 0; i < 40 && (await image()).width === before.width; i++) await page.waitForTimeout(100);
+  const grown = await image();
+  assert.deepEqual([grown.width, grown.height], [before.width + 10, Math.round((before.width + 10) * before.height / before.width)], "Alt+→ grows it 10 px keeping the proportion");
+  await idle();
+  await page.keyboard.press("Alt+Shift+ArrowUp");
+  for (let i = 0; i < 40 && (await image()).height === grown.height; i++) await page.waitForTimeout(100);
+  const free = await image();
+  assert.deepEqual([free.width, free.height], [grown.width, grown.height - 10], "Alt+Mayús+↑ shrinks only the height");
+  // Shrinking keeps the proportion too (growing would keep it anyway: the corner resize restores it).
+  await idle();
+  await page.keyboard.press("Alt+ArrowLeft");
+  for (let i = 0; i < 40 && (await image()).width === free.width; i++) await page.waitForTimeout(100);
+  const shrunk = await image();
+  assert.deepEqual([shrunk.width, shrunk.height], [free.width - 10, Math.round((free.width - 10) * free.height / free.width)], "Alt+← shrinks it 10 px keeping the proportion");
+  // The layer list: one Tab stop for all its buttons (a button without the attribute is a Tab stop too).
+  assert.equal(await page.evaluate(() => [...document.querySelectorAll("#layer-list button")].filter(b => b.tabIndex >= 0 && !b.disabled).length), 1, "one Tab stop in the whole layer list");
+  const where = () => page.evaluate(() => { const b = document.activeElement, li = b.closest("li"); return li ? `${[...li.parentElement.children].indexOf(li)}:${[...b.classList].find(c => c.startsWith("layer-"))}` : b.id; });
+  await page.locator("#layer-list li").first().locator(".layer-name").focus();
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await where(), "1:layer-name", "Down goes to the next layer, same column");
+  await page.keyboard.press("Home");
+  assert.equal(await where(), "1:layer-eye", "Home goes to the row's first button");
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await where(), "1:layer-lock", "Right goes to the next button");
+  await page.keyboard.press("End");
+  assert.equal(await where(), "1:layer-delete", "End goes to the last");
+  await page.keyboard.press("ArrowUp");
+  assert.equal(await where(), "0:layer-delete", "Up keeps the column");
+  await page.keyboard.press("Tab");
+  assert.equal(await where(), "add-layer", "Tab leaves the list in one step");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await where(), "0:layer-delete", "and Shift+Tab comes back to where it was");
+});
+
+test("an agent's overlay is painted with its layer and hides with it", async () => {
+  const agent = { id: "codex:overlay", label: "Codex · overlay" };
+  const { boardId } = await (await fetch(`${base}/api/boards`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ov", width: 320, height: 240 }) })).json();
+  await fetch(`${base}/api/boards/${boardId}/canvas-capture`, { method: "POST", headers: { "content-type": "image/png", "x-board-version": "0" }, body: solidPng(320, 240, [255, 0, 0]) });
+  const added = await fetch(`${base}/api/boards/${boardId}/overlays`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent, toolCallId: "ov-add", source: "current-capture", fit: "native", opacity: 1 }) });
+  assert.equal(added.status, 201);
+  await page.goto(`${base}/boards/${boardId}`);
+  await page.getByText("Board cargado").waitFor();
+  const pixel = () => page.evaluate(() => Array.from(ctx.getImageData(170, 130, 1, 1).data.slice(0, 3)));
+  await page.waitForFunction(() => ctx.getImageData(170, 130, 1, 1).data[1] < 50);
+  assert.deepEqual(await pixel(), [255, 0, 0], "the overlay is painted");
+  await page.locator("li.agent-layer .layer-eye").click();
+  await page.waitForFunction(() => ctx.getImageData(170, 130, 1, 1).data[1] > 200);
+  assert.deepEqual(await pixel(), [255, 255, 255], "hiding the agent's layer hides its overlay");
 });
 
 test("an agent's layer and the Agentes list show only its session; the client is in the tooltip and the accessible name", async () => {

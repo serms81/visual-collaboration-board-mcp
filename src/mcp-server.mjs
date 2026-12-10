@@ -24,7 +24,7 @@ function failure(kind, toolCallId, error, extra = {}) {
   record(kind, { toolCallId, ...extra, outcome: "error", error: String(error) });
   return { isError: true, content: [{ type: "text", text: String(error) }] };
 }
-const server = new McpServer({ name: "visual-collaboration-board", version: "0.16.3" }, { capabilities: { resources: { subscribe: true } } });
+const server = new McpServer({ name: "visual-collaboration-board", version: "0.17.0" }, { capabilities: { resources: { subscribe: true } } });
 
 // Who is writing: the MCP client (from the initialize handshake) plus the session that launched this
 // process. Claude Code passes CLAUDE_CODE_SESSION_ID to its MCP servers, but not the session name, so the
@@ -361,7 +361,7 @@ server.registerTool("remove_human_paths", {
 
 server.registerTool("add_image_overlay", {
   title: "Add a temporary image overlay",
-  description: "Place a PNG reference layer using an explicit fit policy. Default native rejects images that do not fit without mutating the board and returns geometric options. Retry with contain (preserve all, margins) or cover (explicit crop); no silent distortion.",
+  description: "Place a PNG reference image in your own layer (painted with it and in its place in the layer order; the person can hide it with that layer), using an explicit fit policy. Default native rejects images that do not fit without mutating the board and returns geometric options. Retry with contain (preserve all, margins) or cover (explicit crop); no silent distortion.",
   inputSchema: z.object({ boardId: z.string().min(1), source: z.enum(["current-capture", "stored-capture", "file"]), captureBoardId: z.string().min(1).optional(), captureVersion: z.number().int().min(0).optional(), filePath: z.string().min(1).optional(), opacity: z.number().min(0).max(1).optional(), fit: z.enum(["native", "contain", "cover"]).optional() })
 }, async ({ boardId, source, captureBoardId, captureVersion, filePath, opacity, fit }) => {
   const toolCallId = randomUUID();
@@ -378,14 +378,14 @@ server.registerTool("add_image_overlay", {
 
 server.registerTool("remove_image_overlay", {
   title: "Remove an image overlay",
-  description: "Remove a temporary image reference layer by overlay ID without removing any human or agent paths.",
+  description: "Remove one of your image overlays by overlay ID, without removing any human or agent paths. An agent removes only the overlays it added.",
   inputSchema: z.object({ boardId: z.string().min(1), overlayId: z.string().min(1) })
 }, async ({ boardId, overlayId }) => {
   const toolCallId = randomUUID();
   record("remove_image_overlay-called", { toolCallId, boardId, overlayId });
   try {
     await ensureBoardServer();
-    const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/overlays/${encodeURIComponent(overlayId)}`, { method: "DELETE" });
+    const response = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/overlays/${encodeURIComponent(overlayId)}`, { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ origin: "mcp", agent: agentIdentity(), toolCallId }) });
     const result = await json(response);
     record("remove_image_overlay-result", { toolCallId, boardId, overlayId, result, outcome: "ok" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
